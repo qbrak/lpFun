@@ -222,6 +222,11 @@ nodes `leja_dyadic_nodes` by fast cosine transforms where that is cheaper. Its r
 error does not grow with the condition numbers of the triangular factors, and it uses more
 memory than `"lu"`.
 
+`fun.interp(function_values, refine=True)` adds one step of iterative refinement: the
+residual, evaluated with the Vandermonde matrix itself (as `"product_set"` does), is
+interpolated and added to the coefficients. This removes most of the rounding error of the
+triangular factors, at the cost of a second interpolation and one evaluation.
+
 ### Main methods
 
 | Task                               | Method                                | Description                                                                         |

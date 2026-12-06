@@ -429,6 +429,9 @@ class Function(AbstractFunction):
         self._spinner_label = "Constructing transform plan..."
         plan_start = time.time()
         self._plan = transform_plan(self._T, self._cs_T, self._pi, self._m, self._backend)
+        # layout of the evaluation on product sets; if `eval` does not use it, it is
+        # built by the first refined `interp`
+        self._product_set_plan = None
         if self._transform == "product_set":
             try:
                 self._product_set_plan = self._get_product_set_plan()
@@ -551,7 +554,7 @@ class Function(AbstractFunction):
         self._spinner_label = "Precompiling point evaluation..."
         self(zeros_N, one_zero)
 
-    def interp(self, function_values: np.ndarray) -> np.ndarray:
+    def interp(self, function_values: np.ndarray, refine: bool = False) -> np.ndarray:
         """
         Interpolate function values by computing their polynomial coefficients.
 
@@ -564,6 +567,16 @@ class Function(AbstractFunction):
         function_values : np.ndarray
             Function values sampled on the interpolation grid points.
             The array must have length equal to the number of grid points.
+        refine : bool, optional
+            If True, one step of iterative refinement follows the transform: with c the
+            coefficients it returns, the residual `function_values - E(c)` is interpolated
+            too and added to c. Here E is an evaluation that applies the Vandermonde
+            matrix itself, whatever `transform` is, so the residual sees the rounding
+            error of the triangular factors: the evaluation on product sets
+            (`lpfun.core.product_set`). The cost is two transforms and one evaluation,
+            and the memory of that evaluation: its buffers grow with m for thin index
+            sets (about 50 times the coefficients for m = 10, p = 1), and it needs
+            (n + 1)^(m - 1) < 2^63. The default is False.
 
         Returns
         -------
@@ -581,6 +594,21 @@ class Function(AbstractFunction):
         >>> coeffs = fun.interp(values)
         """
         function_values = self._check_length(function_values, "function_values")
+        coefficients = self._interp(function_values)
+        if refine:
+            residual = function_values - self._eval_vandermonde(coefficients)
+            coefficients += self._interp(residual)
+        return coefficients
+
+    def _eval_vandermonde(self, coefficients: np.ndarray) -> np.ndarray:
+        """Values on the grid by the evaluation on product sets, which applies the
+        Vandermonde matrix itself."""
+        if self._product_set_plan is None:
+            self._product_set_plan = self._get_product_set_plan()
+        return product_set_eval(coefficients, **self._product_set_plan)
+
+    def _interp(self, function_values: np.ndarray) -> np.ndarray:
+        """Coefficients of the interpolant by the transform with the triangular factors."""
         if self._interp_solve:
             return itransform(
                 self._interp_factors, self._interp_lower, function_values, **self._plan

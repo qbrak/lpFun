@@ -865,6 +865,85 @@ def test_transform_option():
     assert "product_set" in repr(lpfun.Function(2, 5, basis="chebyshev", **KW))
 
 
+# Refinement of interp
+
+
+@pytest.mark.parametrize(
+    "m, n, p, ba, pr, be",
+    list(product([1, 2, 3, 4], [1, 4, 9], [1.0, 2.0, np.inf], bases, precomputation, ["tube", "blas"])),
+)
+def test_interp_refine(m: int, n: int, p: float, ba: str, pr: bool, be: str):
+    fun = lpfun.Function(m, n, p, basis=ba, backend=be, transform="lu", precomputation=pr, **KW)
+    vander = {"newton": "newton2lagrange", "chebyshev": "chebyshev2lagrange", "legendre": "legendre2lagrange"}
+    Vx = getattr(lpfun.basis.vander, vander[ba])(fun.nodes)
+    A = fun.index_set
+    V = np.ones((len(A), len(A)))
+    for d in range(m):
+        V *= Vx[A[:, d][:, None], A[:, d][None, :]]
+    c = np.random.default_rng(m * 10 + n).uniform(-1, 1, len(fun))
+    f = V @ c
+    f_before = f.copy()
+    plain = fun.interp(f)
+    assert fun._product_set_plan is None  # built by the first refined interp
+    refined = fun.interp(f, refine=True)
+    assert fun._product_set_plan is not None
+    np.testing.assert_array_equal(f, f_before)
+    np.testing.assert_array_equal(fun.interp(f), plain)
+    # the refined coefficients are those of one more step on the residual of the dense
+    # matrix (compared for the Chebyshev basis only: the Newton and Legendre coefficients
+    # are determined to the condition number of the interpolation, not to rounding)
+    scale = np.abs(V).sum(axis=1).max()
+    if ba == "chebyshev":
+        step = fun.interp(f - V @ plain)
+        np.testing.assert_allclose(refined, plain + step, rtol=0, atol=1e-11 * scale)
+    np.testing.assert_allclose(V @ refined, f, rtol=0, atol=1e-12 * scale)
+
+
+def test_interp_refine_step():
+    # the refined coefficients are the plain ones plus the interpolation of the residual
+    # of the evaluation on product sets, to the last bit
+    from lpfun.core.product_set import product_set_eval
+
+    fun = lpfun.Function(3, 30, basis="chebyshev", transform="lu", **KW)
+    f = np.random.default_rng(0).uniform(-1, 1, len(fun))
+    plain = fun.interp(f)
+    refined = fun.interp(f, refine=True)
+    residual = f - product_set_eval(plain, **fun._product_set_plan)
+    assert np.abs(residual).max() > 0.0
+    np.testing.assert_array_equal(refined, plain + fun.interp(residual))
+
+
+@pytest.mark.parametrize(
+    "m, n, ba, pr",
+    [(1, 300, "chebyshev", True), (1, 300, "chebyshev", False), (2, 150, "chebyshev", True),
+     (2, 150, "chebyshev", False), (2, 400, "chebyshev", True), (3, 60, "chebyshev", True),
+     (3, 128, "chebyshev", True), (4, 24, "chebyshev", True)],
+)
+def test_interp_refine_accuracy(m: int, n: int, ba: str, pr: bool):
+    # the step brings the residual to rounding level and the coefficients closer, with
+    # the residual by matrix products and by cosine transforms (the two largest n)
+    fun = lpfun.Function(m, n, basis=ba, transform="product_set", precomputation=pr, **KW)
+    c = np.random.default_rng(n).uniform(-1, 1, len(fun))
+    f = fun.eval(c)
+    plain, refined = fun.interp(f), fun.interp(f, refine=True)
+    assert np.abs(fun.eval(refined) - f).max() <= 2e-14 * np.abs(f).max()
+    assert np.abs(fun.eval(refined) - f).max() < np.abs(fun.eval(plain) - f).max()
+    assert np.abs(refined - c).max() < np.abs(plain - c).max()
+
+
+def test_interp_refine_every_transform():
+    # refine does not depend on the transform of eval
+    for m in (2, 4):
+        fun = lpfun.Function(m, 6, basis="chebyshev", transform="product_set", **KW)
+        ref = lpfun.Function(m, 6, basis="chebyshev", transform="lu", **KW)
+        f = np.random.default_rng(m).uniform(-1, 1, len(fun))
+        np.testing.assert_array_equal(fun.interp(f, refine=True), ref.interp(f, refine=True))
+    cheb2nd = lpfun.basis.nodes.cheb2nd_nodes
+    fun = lpfun.Function(2, 6, basis="chebyshev", nodes=cheb2nd, **KW)  # no cosine transform
+    f = np.random.default_rng(0).uniform(-1, 1, len(fun))
+    np.testing.assert_allclose(fun.eval(fun.interp(f, refine=True)), f, rtol=0, atol=1e-13)
+
+
 # defaults and input checks
 
 KW = dict(precompilation=False, report=False)
