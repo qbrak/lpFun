@@ -97,7 +97,7 @@ from lpfun.basis.nodes import leja_nodes
 fun = Function(
     spatial_dimension=3,
     polynomial_degree=20,
-    nodes=leja_nodes,  # default nodes are cheb2nd_nodes
+    nodes=leja_nodes,  # default nodes are leja_dyadic_nodes
 )
 
 print(f"Dimension of the polynomial space = {len(fun)}")

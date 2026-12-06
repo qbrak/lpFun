@@ -191,8 +191,8 @@ def test_chebyshev2lagrange_lobatto(n: int):
 
 @pytest.mark.parametrize("n", list(range(1, 41)) + [64, 100, 257])
 def test_lobatto_detection(n: int):
-    # the default nodes in Leja order are detected as the Chebyshev-Lobatto points
-    fun = lpfun.Function(1, n, basis="chebyshev", **KW)
+    # the Chebyshev nodes in Leja order are detected as the Chebyshev-Lobatto points
+    fun = lpfun.Function(1, n, basis="chebyshev", nodes=lpfun.basis.nodes.cheb2nd_nodes, **KW)
     lidx = lpfun.function._lobatto_indices(fun.nodes)
     assert lidx is not None and np.array_equal(np.sort(lidx), np.arange(n + 1))
     assert np.array_equal(fun.nodes, np.cos(lidx * np.pi / n))
@@ -214,12 +214,15 @@ def test_lobatto_detection_negative():
     assert detect(np.sin(np.pi / 2 - np.arange(10) * np.pi / 9)) is not None
 
 
-@pytest.mark.parametrize("m, n, p", list(product([1, 2, 3, 4], [1, 4, 7, 8], ps)))
-def test_chebyshev_roundtrip(m: int, n: int, p: float):
-    # Chebyshev basis on the default nodes (exact-angle factors): eval inverts interp
+NODES = [lpfun.basis.nodes.leja_dyadic_nodes, lpfun.basis.nodes.cheb2nd_nodes]
+
+
+@pytest.mark.parametrize("m, n, p, nodes", list(product([1, 2, 3, 4], [1, 4, 7, 8], ps, NODES)))
+def test_chebyshev_roundtrip(m: int, n: int, p: float, nodes):
+    # Chebyshev basis on Chebyshev-Lobatto nodes (exact-angle factors): eval inverts interp
     rng = np.random.default_rng(1)
     for pr in precomputation:
-        fun = lpfun.Function(m, n, p, basis="chebyshev", precomputation=pr, **KW)
+        fun = lpfun.Function(m, n, p, nodes=nodes, basis="chebyshev", precomputation=pr, **KW)
         f = rng.uniform(-1, 1, len(fun))
         np.testing.assert_allclose(fun.eval(fun.interp(f)), f, rtol=0, atol=1e-12)
 
@@ -227,13 +230,14 @@ def test_chebyshev_roundtrip(m: int, n: int, p: float):
 @pytest.mark.parametrize("n", [5, 16, 40])
 def test_lu_1d_exact_vs_dense(n: int):
     # 1D: interp equals the dense solve with the exact-node Vandermonde to ~eps*cond
-    probe = lpfun.Function(1, n, basis="chebyshev", **KW)
+    cheb = dict(basis="chebyshev", nodes=lpfun.basis.nodes.cheb2nd_nodes)
+    probe = lpfun.Function(1, n, **cheb, **KW)
     lidx = _lidx(probe.nodes)
     V = np.cos((np.outer(lidx, np.arange(n + 1)) % (2 * n)) * np.pi / n)
     f = np.random.default_rng(n).uniform(-1, 1, n + 1)
     c_dense = np.linalg.solve(V, f)
     for pr in precomputation:
-        fun = lpfun.Function(1, n, basis="chebyshev", precomputation=pr, **KW)
+        fun = lpfun.Function(1, n, precomputation=pr, **cheb, **KW)
         np.testing.assert_allclose(fun.interp(f), c_dense, rtol=0, atol=1e-13 * np.abs(c_dense).max())
 
 
@@ -268,11 +272,71 @@ def test_leja_order_large_degree_interp():
     # beyond ~1082 nodes the old ordering degenerated and the (non-pivoted) LU of the
     # Vandermonde matrix blew up: at n = 1500 the 1D interp error was ~1e18
     n = 1500
-    fun = lpfun.Function(1, n, basis="chebyshev", precompilation=False, report=False)
+    fun = lpfun.Function(
+        1, n, basis="chebyshev", nodes=lpfun.basis.nodes.cheb2nd_nodes, precompilation=False, report=False
+    )
     lidx = np.rint(np.arccos(fun.nodes) * n / np.pi).astype(np.int64)
     V = np.cos((np.outer(lidx, np.arange(n + 1)) % (2 * n)) * np.pi / n)  # T_k at the exact nodes
     c = np.random.default_rng(n).uniform(-1, 1, n + 1)
     assert np.abs(fun.interp(V @ c) - c).max() <= 5e-12
+
+
+# Leja dyadic nodes: the default, nested, kept in their own order
+
+
+def _dyadic_lidx(n: int):
+    """Lobatto indices and Lobatto degree of the first n + 1 Leja dyadic nodes."""
+    level = lpfun.basis.nodes.leja_dyadic_level(n + 1)
+    return lpfun.core.grid.get_leja_dyadic_order(level)[: n + 1], 1 << level
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 100, 129])
+def test_leja_dyadic_nodes(n: int):
+    x = lpfun.basis.nodes.leja_dyadic_nodes(n)
+    assert len(np.unique(x)) == n
+    # nested: the nodes for n are the first nodes for every larger n
+    np.testing.assert_array_equal(x, lpfun.basis.nodes.leja_dyadic_nodes(2 * n + 3)[:n])
+    # the first 2^j + 1 nodes are the Chebyshev-Lobatto grid of degree 2^j
+    j = 0
+    while (1 << j) + 1 <= n:
+        grid = np.cos(np.arange((1 << j) + 1) * np.pi / (1 << j))
+        np.testing.assert_allclose(np.sort(x[: (1 << j) + 1]), np.sort(grid), rtol=0, atol=1e-15)
+        j += 1
+    # Leja inside a level: every new node maximises the product of distances to its
+    # predecessors among the nodes of its level that are still free
+    lidx, degree = _dyadic_lidx(n - 1)
+    for i in range(3, n):
+        step = lidx[i] & -lidx[i]  # the level of node i: odd multiples of step
+        free = np.setdiff1d(np.arange(step, degree, 2 * step), lidx[:i])
+        score = [np.sum(np.log(np.abs(np.cos(l * np.pi / degree) - x[:i]))) for l in free]
+        assert np.sum(np.log(np.abs(x[i] - x[:i]))) >= max(score) - 1e-9
+
+
+@pytest.mark.parametrize("n", [1, 2, 5, 12, 16, 33, 100])
+def test_default_nodes(n: int):
+    # the default nodes are the Leja dyadic nodes, in their own order
+    fun = lpfun.Function(1, n, basis="chebyshev", **KW)
+    np.testing.assert_array_equal(fun.nodes, lpfun.basis.nodes.leja_dyadic_nodes(n + 1))
+    np.testing.assert_array_equal(fun.leja_order, np.arange(n + 1))
+    # 1D: interp equals the dense solve with the Vandermonde matrix of the exact nodes
+    lidx, degree = _dyadic_lidx(n)
+    V = np.cos((np.outer(lidx, np.arange(n + 1)) % (2 * degree)) * np.pi / degree)
+    f = np.random.default_rng(n).uniform(-1, 1, n + 1)
+    c_dense = np.linalg.solve(V, f)
+    np.testing.assert_allclose(fun.interp(f), c_dense, rtol=0, atol=1e-13 * np.abs(c_dense).max())
+
+
+@pytest.mark.parametrize("m, p, ba", list(product([1, 2, 3], ps, bases)))
+def test_embed_default_nodes(m: int, p: float, ba: str):
+    # nested grids: every degree embeds into every larger one
+    small = lpfun.Function(m, 5, p, basis=ba, **KW)
+    large = lpfun.Function(m, 11, p, basis=ba, **KW)
+    idx = small.embed(large)
+    np.testing.assert_array_equal(large.grid[idx], small.grid)
+    coeffs = np.random.default_rng(m).uniform(-1, 1, len(small))
+    coeffs_large = np.zeros(len(large))
+    coeffs_large[idx] = coeffs
+    np.testing.assert_allclose(large.eval(coeffs_large)[idx], small.eval(coeffs), rtol=0, atol=1e-11)
 
 
 # BLAS backend of the LU transforms

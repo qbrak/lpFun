@@ -15,6 +15,7 @@ from lpfun.utils import (
 # core
 from lpfun.core.grid import (
     get_leja_order,
+    get_leja_dyadic_order,
     get_grid,
 )
 from lpfun.core.set import (
@@ -45,7 +46,9 @@ from lpfun.basis.eval import (
 )
 from lpfun.basis.nodes import (
     cheb2nd_nodes,
-    leja_nodes,  # NOTE alternative for adaptivity
+    leja_nodes,
+    leja_dyadic_nodes,
+    leja_dyadic_level,
 )
 from lpfun.basis.vander import (
     newton2lagrange,
@@ -146,7 +149,7 @@ class Function(AbstractFunction):
         spatial_dimension: int,
         polynomial_degree: int,
         lp_degree: float = 2.0,
-        nodes: Callable[[int], np.ndarray] = cheb2nd_nodes,
+        nodes: Callable[[int], np.ndarray] = leja_dyadic_nodes,
         basis: Literal["newton", "chebyshev", "legendre"] = "newton",
         precomputation: bool = True,
         precompilation: bool = True,
@@ -168,13 +171,21 @@ class Function(AbstractFunction):
             The default is 2.0, coressponding to the Euclidean degree
         nodes : callable, optional
             A callable that takes an integer `n` and returns an array of `n` one-dimensional distinct interpolation nodes.
-            Typical choices are Chebyshev nodes `cheb2nd_nodes` or Leja nodes `leja_nodes`.
+            The default is `leja_dyadic_nodes`, the Chebyshev-Lobatto points in a nested
+            order: the nodes for degree n are the first n + 1 nodes of one fixed sequence,
+            whose first 2^j + 1 nodes are the Chebyshev-Lobatto grid of degree 2^j. So the
+            grid for degree n is contained in the grid for every larger degree (`embed`
+            reuses all samples), and for n = 2^j the nodes are the n + 1 Chebyshev-Lobatto
+            points. They are used in their own order.
+            Other choices are the Chebyshev nodes `cheb2nd_nodes` or the Leja nodes
+            `leja_nodes`; the nodes of any other callable are brought into Leja order.
         basis: str, optional
             The polynomial basis used for constructing Vandermonde and differentiation matrices.
-            For the Chebyshev basis on the Chebyshev-Lobatto points cos(l pi / n),
-            l = 0, ..., n, in any order (the default nodes), the 1D Vandermonde matrix is
-            built from the exact angles, T_k(cos(l pi / n)) = cos(k l pi / n) with the
-            integer angle k l reduced first, so every entry is accurate to about one ulp;
+            For the Chebyshev basis on the default nodes, and on the Chebyshev-Lobatto
+            points cos(l pi / n), l = 0, ..., n, in any order (`cheb2nd_nodes`), the 1D
+            Vandermonde matrix is built from the exact angles, T_k(cos(l pi / n)) =
+            cos(k l pi / n) with the integer angle k l reduced first, so every entry is
+            accurate to about one ulp;
             at other nodes the three-term recurrence typically loses k * eps in column k,
             and up to k^2 * eps near the nodes +-1.
             The default is "newton".
@@ -281,11 +292,19 @@ class Function(AbstractFunction):
         if len(np.unique(x)) != self._n + 1:
             self._stop_spinner() if report else None
             raise ValueError("The provided nodes are not pairwise distinct.")
-        self._leja_order = get_leja_order(x)
-        self._x = x[self._leja_order]
-
-        # exact Lobatto angles of the nodes, if they are the Chebyshev-Lobatto points
-        lidx = _lobatto_indices(self._x) if basis == "chebyshev" else None
+        if nodes is leja_dyadic_nodes:
+            # already in their nested order: x[i] = cos(lidx[i] pi / lobatto_degree)
+            self._leja_order = np.arange(self._n + 1)
+            self._x = x
+            level = leja_dyadic_level(self._n + 1)
+            lobatto_degree = 1 << level
+            lidx = get_leja_dyadic_order(level)[: self._n + 1]
+        else:
+            self._leja_order = get_leja_order(x)
+            self._x = x[self._leja_order]
+            # exact Lobatto angles of the nodes, if they are the Chebyshev-Lobatto points
+            lobatto_degree = self._n
+            lidx = _lobatto_indices(self._x)
 
         # grid
         self._spinner_label = "Constructing grid..."
@@ -300,7 +319,7 @@ class Function(AbstractFunction):
             Dx = newton2derivative(self._x)
         elif basis == "chebyshev":
             if lidx is not None:
-                Vx = chebyshev2lagrange_lobatto(lidx, self._n)
+                Vx = chebyshev2lagrange_lobatto(lidx, lobatto_degree)
             else:
                 Vx = chebyshev2lagrange(self._x)
             Dx = chebyshev2derivative(self._x)
