@@ -65,6 +65,7 @@ def chebyshev2lagrange_lobatto(lidx: np.ndarray, n: int) -> np.ndarray:
 
     Chebyshev Vandermonde matrix at Chebyshev-Lobatto nodes given by their integer
     indices, V[i, k] = T_k(cos(l_i pi / n)) = cos(k l_i pi / n), i, k = 0..len(lidx)-1.
+    ``lidx`` may hold any subset of the indices 0, ..., n, in any order.
 
     The three-term recurrence of ``chebyshev2lagrange`` introduces numerical errors: it
     starts from the rounded node fl(cos(l pi / n)), and this rounding grows to
