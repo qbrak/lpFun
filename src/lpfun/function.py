@@ -37,6 +37,14 @@ from lpfun.core.product_set import (
     product_set_plan,
     product_set_eval,
 )
+from lpfun.core.fct import (
+    fct_plan,
+    fct_eval,
+)
+from lpfun.core.fct_interp import (
+    fct_interp_plan,
+    fct_interp,
+)
 
 # basis
 from lpfun.basis.diff import (
@@ -161,7 +169,7 @@ class Function(AbstractFunction):
         threshold: int = 150_000_000,
         report: bool = True,
         backend: Literal["auto", "tube", "blas"] = "auto",
-        transform: Literal["auto", "lu", "product_set"] = "auto",
+        transform: Literal["auto", "lu", "product_set", "fct", "fct_interp"] = "auto",
     ):
         """
         Initialize the `Function` object for multivariate polynomial interpolation on quasi-tensorial grids.
@@ -239,11 +247,17 @@ class Function(AbstractFunction):
             for long tubes. It is available for every basis and every choice of nodes, does not
             use `backend`, and its rounding error does not grow with the condition
             numbers of the factors.
+            "fct" evaluates by fast cosine transforms on the tubes (`lpfun.core.fct`). It
+            needs the Chebyshev basis and the default nodes `leja_dyadic_nodes`, and does
+            not use `backend`.
+            "fct_interp" is "fct" with `interp` by fast cosine transforms too
+            (`lpfun.core.fct_interp`), instead of the triangular factors.
             "auto" picks "product_set" for m <= 2, for p = inf, and for p >= 2 up to
             m = 4, and "lu" otherwise. It also picks "lu" if `backend` is given as "tube",
             and if the buffers of "product_set" would hold more than 3.5 times as many
             entries as there are coefficients (`lpfun.core.product_set.MEMORY`).
-            `interp`, `diff` and `diffT` do not depend on this option.
+            `diff` and `diffT` do not depend on this option, and `interp` only for
+            "fct_interp".
             The default is "auto".
 
         Raises
@@ -251,7 +265,9 @@ class Function(AbstractFunction):
         ValueError
             If the dimension of the polynomial space exceeds `threshold`.
         ValueError
-            If `basis`, `backend` or `transform` is invalid.
+            If `basis`, `backend` or `transform` is invalid, or if `transform` is "fct"
+            or "fct_interp" and the basis is not "chebyshev" or the nodes are not
+            `leja_dyadic_nodes`.
         ValueError
             If `spatial_dimension`, `polynomial_degree` or `lp_degree` is out of range, or
             if `nodes` does not return n + 1 distinct nodes.
@@ -292,9 +308,16 @@ class Function(AbstractFunction):
         if backend == "auto" or self._m == 1:  # m = 1: a single tube
             backend = "blas" if self._m >= 2 else "tube"
         self._backend = str(backend)
-        if not transform in ["auto", "lu", "product_set"]:
+        if not transform in ["auto", "lu", "product_set", "fct", "fct_interp"]:
             self._stop_spinner() if report else None
             raise ValueError("Invalid choice for transform.")
+        if transform in ["fct", "fct_interp"]:
+            if not (basis == "chebyshev" and nodes is leja_dyadic_nodes):
+                self._stop_spinner() if report else None
+                raise ValueError(
+                    f'transform="{transform}" needs basis="chebyshev" and the default nodes '
+                    "leja_dyadic_nodes."
+                )
         if transform == "auto":
             # where the evaluation on product sets was measured faster: its sets grow with
             # m, and the faster the thinner the index set is
@@ -443,6 +466,12 @@ class Function(AbstractFunction):
             if auto_transform and product_set.product_set_memory(self._product_set_plan) > limit:
                 self._transform = "lu"
                 self._product_set_plan = None
+        if self._transform in ["fct", "fct_interp"]:
+            self._fct_plan = fct_plan(self._A, self._T, self._cs_T, self._m, self._n)
+        if self._transform == "fct_interp":
+            self._fct_interp_plan = fct_interp_plan(
+                self._A, self._T, self._cs_T, self._m, self._n, self._fct_plan
+            )
         self._construction_ms += (time.time() - plan_start) * 1000
 
         # warmup JIT compiler
@@ -522,7 +551,8 @@ class Function(AbstractFunction):
 
     @property
     def transform(self) -> str:
-        """The algorithm behind `eval`, "lu" or "product_set"."""
+        """The algorithm behind `eval`, "lu", "product_set" or "fct"; "fct_interp" if `interp`
+        is by fast cosine transforms too."""
         return self._transform
 
     def _get_product_set_plan(self) -> dict:
@@ -608,7 +638,10 @@ class Function(AbstractFunction):
         return product_set_eval(coefficients, **self._product_set_plan)
 
     def _interp(self, function_values: np.ndarray) -> np.ndarray:
-        """Coefficients of the interpolant by the transform with the triangular factors."""
+        """Coefficients of the interpolant by the transform with the triangular factors, or
+        by fast cosine transforms with transform="fct_interp"."""
+        if self._transform == "fct_interp":
+            return fct_interp(function_values, **self._fct_interp_plan)
         if self._interp_solve:
             return itransform(
                 self._interp_factors, self._interp_lower, function_values, **self._plan
@@ -650,6 +683,8 @@ class Function(AbstractFunction):
         coefficients = self._check_length(coefficients, "coefficients")
         if self._transform == "product_set":
             return product_set_eval(coefficients, **self._product_set_plan)
+        if self._transform in ["fct", "fct_interp"]:
+            return fct_eval(coefficients, **self._fct_plan)
         return transform(self._eval_factors, self._eval_lower, coefficients, **self._plan)
 
     def diff(

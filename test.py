@@ -944,6 +944,176 @@ def test_interp_refine_every_transform():
     np.testing.assert_allclose(fun.eval(fun.interp(f, refine=True)), f, rtol=0, atol=1e-13)
 
 
+# Evaluation by fast cosine transforms (transform="fct")
+
+
+def _chebyshev_dense(fun) -> np.ndarray:
+    """V[i, j] = prod_d T_{A[j, d]}(x_{A[i, d]}), from the exact angles of the default nodes."""
+    lidx, degree = _dyadic_lidx(fun.polynomial_degree)
+    Vx = np.cos((np.outer(lidx, np.arange(len(lidx))) % (2 * degree)) * np.pi / degree)
+    A = fun.index_set
+    V = np.ones((len(A), len(A)))
+    for d in range(A.shape[1]):
+        V *= Vx[A[:, d][:, None], A[:, d][None, :]]
+    return V
+
+
+@pytest.mark.parametrize("N", [1, 2, 3, 4, 5, 6, 9, 10, 17, 33, 34, 100])
+def test_fct_bucket(N: int):
+    from lpfun.core import fct
+
+    M = fct.get_bucket(N)
+    assert M >= N and (M == 2 or (M - 1) & (M - 2) == 0)  # 2^j + 1, j >= 0
+    assert N <= 2 or (M - 1) // 2 + 1 < N  # the smallest one
+    # node i of the bucket is the Lobatto point lob[i] of the grid of M points
+    level = lpfun.basis.nodes.leja_dyadic_level(N)
+    lob = fct.get_lobatto(lpfun.core.grid.get_leja_dyadic_order(level + 1), level + 1, N)
+    x = lpfun.basis.nodes.leja_dyadic_nodes(M)
+    np.testing.assert_allclose(np.cos(lob * np.pi / max(M - 1, 1)), x, rtol=0, atol=1e-15)
+
+
+@pytest.mark.parametrize("L, K", [(1, 1), (1, 9), (9, 1), (5, 5), (7, 12), (12, 7), (33, 33), (20, 70), (70, 20)])
+def test_fct_eval_tube(L: int, K: int):
+    # L coefficients at the first K nodes, by a transform and by a matrix product
+    from lpfun.core import fct
+
+    level = lpfun.basis.nodes.leja_dyadic_level(max(L, K))
+    lidx = lpfun.core.grid.get_leja_dyadic_order(level)
+    V = np.cos((np.outer(lidx, np.arange(len(lidx))) % (2 << level)) * np.pi / (1 << level))
+    c = np.random.default_rng(L + K).uniform(-1, 1, L)
+    ref = V[:K, :L] @ c
+    for dense in (np.zeros((0, 0)), np.ascontiguousarray(V)):
+        np.testing.assert_allclose(fct.eval_tube(c, K, lidx, level, dense), ref, rtol=0, atol=1e-13 * L)
+
+
+@pytest.mark.parametrize(
+    "m, n, p, dense_max",
+    list(product([1, 2, 3, 4, 5], [1, 2, 4, 7, 9], [0.5, 1.0, 2.0, np.inf], [64, 0, 5])),
+)
+def test_fct_eval_against_dense(m: int, n: int, p: float, dense_max: int, monkeypatch):
+    """`eval` with transform="fct" against the dense matrix of the evaluation: by matrix
+    products (dense_max = 64), by transforms only (0) and with both mixed (5); with the
+    top of the recursion on one thread and in parallel."""
+    from lpfun.core import fct
+
+    if (n + 1) ** m > 5000:
+        pytest.skip("the dense reference is too large")
+    monkeypatch.setattr(fct, "DENSE_MAX", dense_max)
+    fun = lpfun.Function(m, n, p, basis="chebyshev", transform="fct", **KW)
+    assert fun._fct_plan["V"].shape[0] == min(n + 1, dense_max)
+    V = _chebyshev_dense(fun)
+    x = np.random.default_rng(m * 10 + n).uniform(-1, 1, len(fun))
+    scale = np.abs(V).sum(axis=1).max()
+    for par_min_tubes in (1, 10**9):
+        monkeypatch.setattr(fct, "PAR_MIN_TUBES", par_min_tubes)
+        np.testing.assert_allclose(fun.eval(x), V @ x, rtol=0, atol=1e-13 * scale)
+    # the transform changes eval only
+    lu = lpfun.Function(m, n, p, basis="chebyshev", transform="lu", **KW)
+    np.testing.assert_array_equal(fun.interp(x), lu.interp(x))
+    np.testing.assert_array_equal(fun.diff(x, m - 1), lu.diff(x, m - 1))
+
+
+@pytest.mark.parametrize("m, n, p", [(1, 300, 2.0), (2, 150, 2.0), (2, 100, np.inf), (2, 200, 1.0), (3, 70, 2.0), (3, 80, 1.0)])
+def test_fct_eval_large(m: int, n: int, p: float):
+    # tubes longer than DENSE_MAX: the transforms against the LU evaluation
+    kw = dict(basis="chebyshev", precompilation=False, report=False)
+    fun = lpfun.Function(m, n, p, transform="fct", **kw)
+    lu = lpfun.Function(m, n, p, transform="lu", **kw)
+    x = np.random.default_rng(n).uniform(-1, 1, len(fun))
+    ref = lu.eval(x)
+    np.testing.assert_allclose(fun.eval(x), ref, rtol=0, atol=1e-10 * np.abs(ref).max())
+    np.testing.assert_allclose(fun.eval(fun.interp(x)), x, rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("m, n", [(2, 150), (3, 20), (3, 70), (4, 12)])
+def test_fct_eval_threads(m: int, n: int):
+    # the result does not depend on the number of threads
+    import numba as nb
+
+    fun = lpfun.Function(m, n, basis="chebyshev", transform="fct", precompilation=False, report=False)
+    x = np.random.default_rng(n).uniform(-1, 1, len(fun))
+    ref = fun.eval(x)
+    threads = nb.get_num_threads()
+    try:
+        for t in sorted({1, 2, threads}):
+            nb.set_num_threads(t)
+            np.testing.assert_array_equal(fun.eval(x), ref)
+    finally:
+        nb.set_num_threads(threads)
+
+
+# Interpolation by fast cosine transforms (transform="fct_interp")
+
+
+@pytest.mark.parametrize("N", [1, 2, 3, 4, 5, 6, 9, 12, 17, 20, 33, 50, 65, 100])
+def test_fct_crop_solve(N: int):
+    # N values at the first N nodes, by transforms and by the dense inverse
+    from lpfun.core import fct, fct_interp as fi
+
+    level = lpfun.basis.nodes.leja_dyadic_level(N)
+    lidx = lpfun.core.grid.get_leja_dyadic_order(level)
+    V = np.cos((np.outer(lidx, np.arange(len(lidx))) % (2 << level)) * np.pi / (1 << level))
+    omega, offsets = fi.get_omega(lpfun.basis.nodes.leja_dyadic_nodes(fct.get_bucket(N)), N)
+    c = np.random.default_rng(N).uniform(-1, 1, N)
+    f = V[:N, :N] @ c
+    none = np.zeros((0, 0))
+    got = fi.crop_solve(f, lidx, level, omega, offsets, np.zeros(0), np.zeros(1, dtype=np.int64), none)
+    np.testing.assert_allclose(got, c, rtol=0, atol=1e-13)
+    # the nodal polynomial of the unseen nodes, and its derivative there
+    x = lpfun.basis.nodes.leja_dyadic_nodes(fct.get_bucket(N))
+    row = omega[offsets[N] : offsets[N + 1]]
+    for i in range(N):
+        np.testing.assert_allclose(row[i], np.prod(2.0 * (x[i] - x[N:])), rtol=1e-12)
+    for i in range(N, len(x)):
+        others = np.delete(x[N:], i - N)
+        np.testing.assert_allclose(row[i], 2.0 * np.prod(2.0 * (x[i] - others)), rtol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "m, n, p, dense_max",
+    list(product([1, 2, 3, 4, 5], [1, 2, 4, 7, 9], [0.5, 1.0, 2.0, np.inf], [64, 0, 5])),
+)
+def test_fct_interp_against_dense(m: int, n: int, p: float, dense_max: int, monkeypatch):
+    """`interp` with transform="fct_interp" against the dense matrix of the evaluation, as
+    `test_fct_eval_against_dense`; with the tubes ending at one column on one thread and
+    in parallel."""
+    from lpfun.core import fct, fct_interp as fi
+
+    if (n + 1) ** m > 5000:
+        pytest.skip("the dense reference is too large")
+    monkeypatch.setattr(fct, "DENSE_MAX", dense_max)
+    fun = lpfun.Function(m, n, p, basis="chebyshev", transform="fct_interp", **KW)
+    assert fun.transform == "fct_interp"
+    V = _chebyshev_dense(fun)
+    c = np.random.default_rng(m * 10 + n).uniform(-1, 1, len(fun))
+    f = V @ c
+    for par_min_tubes in (1, 10**9):
+        monkeypatch.setattr(fi, "PAR_MIN_TUBES", par_min_tubes)
+        np.testing.assert_allclose(fun.interp(f), c, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(fun.interp(f, refine=True), c, rtol=0, atol=1e-11)
+    np.testing.assert_allclose(fun.eval(c), f, rtol=0, atol=1e-13 * np.abs(V).sum(axis=1).max())
+
+
+@pytest.mark.parametrize("m, n, p", [(1, 300, 2.0), (2, 150, 2.0), (2, 100, np.inf), (2, 200, 1.0), (3, 70, 2.0), (3, 80, 1.0)])
+def test_fct_interp_large(m: int, n: int, p: float):
+    # tubes longer than DENSE_MAX: the cropped solves by transforms
+    fun = lpfun.Function(m, n, p, basis="chebyshev", transform="fct_interp", **KW)
+    c = np.random.default_rng(n).uniform(-1, 1, len(fun))
+    np.testing.assert_allclose(fun.interp(fun.eval(c)), c, rtol=0, atol=1e-11)
+
+
+def test_fct_option():
+    cheb2nd = lpfun.basis.nodes.cheb2nd_nodes
+    for tr in ("fct", "fct_interp"):
+        assert lpfun.Function(2, 5, basis="chebyshev", transform=tr, backend="tube", **KW).transform == tr
+        with pytest.raises(ValueError):
+            lpfun.Function(2, 5, transform=tr, **KW)  # Newton basis
+        with pytest.raises(ValueError):
+            lpfun.Function(2, 5, basis="chebyshev", nodes=cheb2nd, transform=tr, **KW)
+    # "auto" never picks them
+    assert lpfun.Function(2, 5, basis="chebyshev", **KW).transform == "product_set"
+
+
 # defaults and input checks
 
 KW = dict(precompilation=False, report=False)
