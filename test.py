@@ -347,7 +347,7 @@ BLAS_NS = [1, 4, 7]
 @pytest.mark.parametrize("m, n, p, ba, pr", list(product([2, 3, 4, 5], BLAS_NS, ps, bases, precomputation)))
 def test_function_blas(m: int, n: int, p: float, ba: str, pr: bool):
     rng = np.random.default_rng(0)
-    kwargs = dict(basis=ba, precomputation=pr, precompilation=False, report=False)
+    kwargs = dict(basis=ba, transform="lu", precomputation=pr, precompilation=False, report=False)
     fun_blas = lpfun.Function(m, n, p, backend="blas", **kwargs)
     fun_tube = lpfun.Function(m, n, p, backend="tube", **kwargs)
     assert fun_blas._backend == "blas"
@@ -422,7 +422,7 @@ def test_tube_serial_kernels(m: int, n: int, ba: str, pr: bool):
     """The tube-wise kernels on one thread give the results of the parallel ones bit for
     bit; a single tube and small problems take them, the BLAS backend never."""
     from lpfun.core import transform as tr
-    kw = dict(basis=ba, precomputation=pr, precompilation=False, report=False)
+    kw = dict(basis=ba, transform="lu", precomputation=pr, precompilation=False, report=False)
     fun = lpfun.Function(m, n, backend="tube", **kw)
     work = int(np.sum(fun._T.astype(np.int64) ** 2)) // 2
     assert fun._plan["serial"] == (m == 1 or work < tr.SERIAL_TUBES)
@@ -446,7 +446,8 @@ def test_transforms_against_dense(m: int, n: int, p: float, ba: str, pr: bool, b
     """`interp`, `eval`, `diff` and `diffT` against the dense matrices of the operators,
     built entry by entry from the 1D matrices: a reference that shares no code with the
     transforms."""
-    fun = lpfun.Function(m, n, p, basis=ba, backend=be, precomputation=pr, precompilation=False, report=False)
+    kw = dict(basis=ba, backend=be, transform="lu", precomputation=pr, precompilation=False, report=False)
+    fun = lpfun.Function(m, n, p, **kw)
     vander = {"newton": "newton2lagrange", "chebyshev": "chebyshev2lagrange", "legendre": "legendre2lagrange"}
     deriv = {"newton": "newton2derivative", "chebyshev": "chebyshev2derivative", "legendre": "legendre2derivative"}
     Vx = getattr(lpfun.basis.vander, vander[ba])(fun.nodes)
@@ -642,6 +643,226 @@ def test_optimal_bucket_lengths_width_term_merges_narrow_buckets(monkeypatch):
     for bad in (dict(call=-1.0), dict(w0=-1.0), dict(w0=float("nan"))):
         with pytest.raises(ValueError):
             blas.optimal_bucket_lengths(T, **bad)
+
+
+# Evaluation on product sets (transform="product_set")
+
+
+@pytest.mark.parametrize(
+    "m, n, p, ba, penalty",
+    list(product([1, 2, 3, 4, 5], [1, 2, 4, 7, 9], [0.5, 1.0, 2.0, np.inf], bases, [None, 0.0])),
+)
+def test_product_set_eval_against_dense(m: int, n: int, p: float, ba: str, penalty):
+    """`eval` with transform="product_set" against the dense matrix of the evaluation, for
+    the default buckets and with every length a bucket of its own (penalty = 0), and by
+    the cosine transform where the basis allows it."""
+    from lpfun.core.product_set import product_set_plan, product_set_eval
+
+    if (n + 1) ** m > 5000:
+        pytest.skip("the dense reference is too large")
+    fun = lpfun.Function(m, n, p, basis=ba, transform="product_set", **KW)
+    vander = {"newton": "newton2lagrange", "chebyshev": "chebyshev2lagrange", "legendre": "legendre2lagrange"}
+    Vx = getattr(lpfun.basis.vander, vander[ba])(fun.nodes)
+    A = fun.index_set
+    V = np.ones((len(A), len(A)))
+    for d in range(m):
+        V *= Vx[A[:, d][:, None], A[:, d][None, :]]
+    x = np.random.default_rng(m * 10 + n).uniform(-1, 1, len(fun))
+    scale = np.abs(V).sum(axis=1).max()
+    if penalty is None:
+        np.testing.assert_allclose(fun.eval(x), V @ x, rtol=0, atol=1e-12 * scale)
+        with pytest.raises(ValueError):
+            fun.eval(x[:-1])
+        # the transform changes eval only
+        lu = lpfun.Function(m, n, p, basis=ba, transform="lu", **KW)
+        np.testing.assert_array_equal(fun.interp(x), lu.interp(x))
+        np.testing.assert_array_equal(fun.diff(x, m - 1), lu.diff(x, m - 1))
+    else:
+        plan = product_set_plan(A, Vx, penalty)
+        assert plan["cube"] == ()
+        np.testing.assert_allclose(product_set_eval(x, **plan), V @ x, rtol=0, atol=1e-12 * scale)
+        # the inputs of a pass tile the input buffer and its outputs the output buffer,
+        # and every row of a block starts on a cache line
+        for blocks in plan["blocks"]:
+            a, b, inp, out, width = blocks.T
+            assert np.array_equal(inp, np.r_[0, np.cumsum(a * width)[:-1]])
+            assert np.array_equal(out, np.r_[0, np.cumsum(b * width)[:-1]])
+            assert np.all(width % 8 == 0)
+            assert np.sum(a * width) <= plan["n_in"] and np.sum(b * width) <= plan["n_out"]
+        with pytest.raises(ValueError):
+            product_set_plan(A, Vx, cube=True)  # no Lobatto positions
+        if ba == "chebyshev":
+            lidx, degree = _dyadic_lidx(n)
+            level = int(degree).bit_length() - 1
+            plan = product_set_plan(A, Vx, lobatto=lidx, level=level, cube=True)
+            assert plan["cube"] == (degree + 1,) * m
+            np.testing.assert_allclose(product_set_eval(x, **plan), V @ x, rtol=0, atol=1e-12 * scale)
+
+
+@pytest.mark.parametrize(
+    "m, n, p, ba",
+    [
+        (2, 150, 2.0, "chebyshev"),
+        (2, 400, 2.0, "chebyshev"),
+        (2, 300, 2.0, "newton"),
+        (2, 500, 1.0, "chebyshev"),
+        (3, 70, 2.0, "chebyshev"),
+        (3, 100, 2.0, "chebyshev"),  # the cube has more points per direction than n + 1
+        (3, 128, 2.0, "chebyshev"),
+        (3, 40, 1.0, "legendre"),
+        (4, 20, 2.0, "chebyshev"),
+    ],
+)
+def test_product_set_eval_large(m: int, n: int, p: float, ba: str):
+    # against the LU evaluation, whichever way the plan takes
+    from lpfun.core.product_set import product_set_plan, product_set_eval
+
+    kw = dict(basis=ba, precompilation=False, report=False)
+    fun = lpfun.Function(m, n, p, transform="product_set", **kw)
+    lu = lpfun.Function(m, n, p, transform="lu", **kw)
+    x = np.random.default_rng(n).uniform(-1, 1, len(fun))
+    ref = lu.eval(x)
+    scale = np.abs(ref).max()
+    np.testing.assert_allclose(fun.eval(x), ref, rtol=0, atol=1e-10 * scale)
+    if ba == "chebyshev":
+        # both ways, each asked for, give the same values
+        lobatto, level = fun._dyadic
+        values = []
+        for cube in (False, True):
+            plan = product_set_plan(fun.index_set, fun._Vx, lobatto=lobatto, level=level, cube=cube)
+            assert (len(plan["cube"]) > 0) == cube
+            values.append(product_set_eval(x, **plan))
+        np.testing.assert_allclose(values[0], values[1], rtol=0, atol=1e-12 * scale)
+
+
+def test_product_set_choice(monkeypatch):
+    # the plan takes the cheaper way by its count of multiply-adds
+    from lpfun.core import product_set
+
+    fun = lpfun.Function(2, 40, basis="chebyshev", **KW)
+    lobatto, level = fun._dyadic
+    for cost, cube in ((0.0, True), (np.inf, False)):
+        monkeypatch.setattr(product_set, "DCT_COST", cost)
+        monkeypatch.setattr(product_set, "DCT_COST_2", cost)
+        plan = product_set.product_set_plan(fun.index_set, fun._Vx, lobatto=lobatto, level=level)
+        assert (len(plan["cube"]) > 0) == cube
+    # without the positions in the grid there is no cosine transform
+    assert product_set.product_set_plan(fun.index_set, fun._Vx)["cube"] == ()
+
+
+def test_product_set_memory(monkeypatch):
+    # buffers much larger than |A| are avoided where there is a choice
+    from lpfun.core import product_set
+
+    monkeypatch.setattr(product_set, "SMALL", 0.0)
+    kw = dict(basis="chebyshev", **KW)
+    # n = 40: the cube of 65^2 points holds 3.3 |A| entries, the products 3.0 |A|
+    for memory, transform, cube in ((1.0, "lu", False), (3.1, "product_set", False), (3.4, "product_set", True)):
+        monkeypatch.setattr(product_set, "MEMORY", memory)
+        monkeypatch.setattr(product_set, "DCT_COST_2", 0.0)  # the cube wherever allowed
+        fun = lpfun.Function(2, 40, **kw)
+        assert fun.transform == transform
+        np.testing.assert_allclose(fun.eval(np.ones(len(fun))).max(), len(fun), rtol=1e-12)
+        # asked for, the product sets are kept, with the smaller buffers
+        fun = lpfun.Function(2, 40, transform="product_set", **kw)
+        assert fun.transform == "product_set"
+        assert (len(fun._product_set_plan["cube"]) > 0) == cube
+        assert product_set.product_set_memory(fun._product_set_plan) <= 3.4 * len(fun)
+
+
+def test_product_set_plan_checks():
+    from lpfun.core.product_set import product_set_plan
+
+    fun = lpfun.Function(2, 8, basis="chebyshev", **KW)
+    lobatto, level = fun._dyadic
+    with pytest.raises(ValueError):
+        product_set_plan(fun.index_set, fun._Vx, cube=True)
+    with pytest.raises(ValueError):
+        product_set_plan(fun.index_set, fun._Vx, lobatto=lobatto)
+    with pytest.raises(ValueError):
+        product_set_plan(fun.index_set, fun._Vx, level=level)
+    # the indices are coded as integers below 2^63: a thin set in 20 dimensions does not fit
+    A = np.zeros((21, 20), dtype=np.int64)
+    A[np.arange(1, 21), np.arange(20)] = 10
+    with pytest.raises(ValueError):
+        product_set_plan(A, np.eye(11))
+
+
+@pytest.mark.parametrize("cube", [False, True])
+def test_product_set_eval_int64(cube: bool):
+    # index arrays of 64 bits, as the plan makes them for buffers beyond 2^31 entries
+    from lpfun.core.product_set import product_set_plan, product_set_eval
+
+    fun = lpfun.Function(3, 9, basis="chebyshev", **KW)
+    lobatto, level = fun._dyadic
+    plan = product_set_plan(fun.index_set, fun._Vx, lobatto=lobatto, level=level, cube=cube)
+    x = np.random.default_rng(0).uniform(-1, 1, len(fun))
+    ref = product_set_eval(x, **plan)
+    plan["first"] = plan["first"].astype(np.int64)
+    plan["final"] = plan["final"].astype(np.int64)
+    plan["between"] = [idx.astype(np.int64) for idx in plan["between"]]
+    np.testing.assert_array_equal(product_set_eval(x, **plan), ref)
+
+
+def test_product_set_pool(monkeypatch):
+    # the products of a pass from a pool of threads, in pieces of columns, and serially
+    from lpfun.core import product_set
+
+    fun = lpfun.Function(4, 7, basis="newton", transform="product_set", **KW)
+    # without the penalty per call the passes have several blocks
+    plan = product_set.product_set_plan(fun.index_set, fun._Vx, penalty=0.0)
+    assert max(len(blocks) for blocks in plan["blocks"]) > 1
+    x = np.random.default_rng(0).uniform(-1, 1, len(fun))
+    ref = product_set.product_set_eval(x, **plan)
+    monkeypatch.setattr(product_set, "POOL_MIN", 0.0)
+    for piece in (5e5, 300.0, 1.0):
+        monkeypatch.setattr(product_set, "PIECE", piece)
+        # BLAS rounds a piece of a block differently from the whole block
+        values = product_set.product_set_eval(x, **plan)
+        np.testing.assert_allclose(values, ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+
+
+def test_product_set_cube_threads():
+    # the cosine transform does not depend on the number of threads
+    import numba as nb
+
+    from lpfun.core.product_set import product_set_plan, product_set_eval
+
+    fun = lpfun.Function(2, 400, basis="chebyshev", **KW)
+    lobatto, level = fun._dyadic
+    plan = product_set_plan(fun.index_set, fun._Vx, lobatto=lobatto, level=level, cube=True)
+    x = np.random.default_rng(0).uniform(-1, 1, len(fun))
+    ref = product_set_eval(x, **plan)
+    threads = nb.get_num_threads()
+    try:
+        for t in sorted({1, min(2, threads), threads}):
+            nb.set_num_threads(t)
+            np.testing.assert_array_equal(product_set_eval(x, **plan), ref)
+    finally:
+        nb.set_num_threads(threads)
+
+
+def test_transform_option():
+    cheb2nd = lpfun.basis.nodes.cheb2nd_nodes
+    for m in (1, 2, 3, 4, 5):
+        for ba in bases:
+            # "auto" for p = 2: product sets up to m = 4
+            auto = "product_set" if m <= 4 else "lu"
+            assert lpfun.Function(m, 5, basis=ba, **KW).transform == auto
+            assert lpfun.Function(m, 5, basis=ba, backend="blas", **KW).transform == auto
+            # backend="tube" asks for the transform without padded buffers
+            assert lpfun.Function(m, 5, basis=ba, backend="tube", **KW).transform == "lu"
+            # explicit choices
+            assert lpfun.Function(m, 5, basis=ba, transform="lu", **KW).transform == "lu"
+            kw = dict(basis=ba, nodes=cheb2nd, transform="product_set", backend="tube")
+            assert lpfun.Function(m, 5, **kw, **KW).transform == "product_set"
+    # "auto" for thin sets: product sets up to m = 2 only; for p = inf: always
+    for m in (1, 2, 3, 4, 5):
+        assert lpfun.Function(m, 5, 1.0, **KW).transform == ("product_set" if m <= 2 else "lu")
+        assert lpfun.Function(m, 5, np.inf, **KW).transform == "product_set"
+    with pytest.raises(ValueError):
+        lpfun.Function(2, 5, basis="chebyshev", transform="dct", **KW)
+    assert "product_set" in repr(lpfun.Function(2, 5, basis="chebyshev", **KW))
 
 
 # defaults and input checks

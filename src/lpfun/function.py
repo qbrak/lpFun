@@ -32,6 +32,11 @@ from lpfun.core.transform import (
     itransform,
     dtransform,
 )
+from lpfun.core import product_set
+from lpfun.core.product_set import (
+    product_set_plan,
+    product_set_eval,
+)
 
 # basis
 from lpfun.basis.diff import (
@@ -156,6 +161,7 @@ class Function(AbstractFunction):
         threshold: int = 150_000_000,
         report: bool = True,
         backend: Literal["auto", "tube", "blas"] = "auto",
+        transform: Literal["auto", "lu", "product_set"] = "auto",
     ):
         """
         Initialize the `Function` object for multivariate polynomial interpolation on quasi-tensorial grids.
@@ -219,13 +225,33 @@ class Function(AbstractFunction):
             "auto" picks "blas" for m >= 2. For m = 1 (a single tube, one matrix-vector
             product) the tube-wise kernel is used whatever the choice.
             The default is "auto".
+        transform : str, optional
+            The algorithm behind `eval`.
+            "lu" applies the triangular factors of the 1D Vandermonde matrix along every
+            direction, executed as `backend` says. It is available for every basis and
+            every choice of nodes.
+            "product_set" applies the 1D Vandermonde matrix itself along every direction
+            (`lpfun.core.product_set`): m passes instead of the 2m of the two factors,
+            on product sets that contain the index set, so on buffers several times the
+            number of coefficients. The passes are dense BLAS products on padded tubes.
+            For the Chebyshev basis on the default nodes `leja_dyadic_nodes` they are
+            replaced by fast cosine transforms on a full grid where that is cheaper, i.e.
+            for long tubes. It is available for every basis and every choice of nodes, does not
+            use `backend`, and its rounding error does not grow with the condition
+            numbers of the factors.
+            "auto" picks "product_set" for m <= 2, for p = inf, and for p >= 2 up to
+            m = 4, and "lu" otherwise. It also picks "lu" if `backend` is given as "tube",
+            and if the buffers of "product_set" would hold more than 3.5 times as many
+            entries as there are coefficients (`lpfun.core.product_set.MEMORY`).
+            `interp`, `diff` and `diffT` do not depend on this option.
+            The default is "auto".
 
         Raises
         ------
         ValueError
             If the dimension of the polynomial space exceeds `threshold`.
         ValueError
-            If `basis` or `backend` is invalid.
+            If `basis`, `backend` or `transform` is invalid.
         ValueError
             If `spatial_dimension`, `polynomial_degree` or `lp_degree` is out of range, or
             if `nodes` does not return n + 1 distinct nodes.
@@ -262,9 +288,23 @@ class Function(AbstractFunction):
         if not backend in ["auto", "tube", "blas"]:
             self._stop_spinner() if report else None
             raise ValueError("Invalid choice for backend.")
+        tube_asked = backend == "tube"
         if backend == "auto" or self._m == 1:  # m = 1: a single tube
             backend = "blas" if self._m >= 2 else "tube"
         self._backend = str(backend)
+        if not transform in ["auto", "lu", "product_set"]:
+            self._stop_spinner() if report else None
+            raise ValueError("Invalid choice for transform.")
+        if transform == "auto":
+            # where the evaluation on product sets was measured faster: its sets grow with
+            # m, and the faster the thinner the index set is
+            # backend="tube" asks for the transform without padded buffers
+            fast = self._m <= 2 or self._p == np.inf or (self._p >= 2.0 and self._m <= 4)
+            transform = "product_set" if fast and not tube_asked else "lu"
+            auto_transform = True
+        else:
+            auto_transform = False
+        self._transform = str(transform)
 
         # index set
         self._spinner_label = "Constructing index set..."
@@ -299,7 +339,9 @@ class Function(AbstractFunction):
             level = leja_dyadic_level(self._n + 1)
             lobatto_degree = 1 << level
             lidx = get_leja_dyadic_order(level)[: self._n + 1]
+            self._dyadic = (lidx, level)
         else:
+            self._dyadic = None
             self._leja_order = get_leja_order(x)
             self._x = x[self._leja_order]
             # exact Lobatto angles of the nodes, if they are the Chebyshev-Lobatto points
@@ -326,6 +368,7 @@ class Function(AbstractFunction):
         elif basis == "legendre":
             Vx = legendre2lagrange(self._x)
             Dx = legendre2derivative(self._x)
+        self._Vx = Vx.copy()
         Dx2 = Dx @ Dx
         Dx3 = Dx @ Dx2
 
@@ -386,6 +429,17 @@ class Function(AbstractFunction):
         self._spinner_label = "Constructing transform plan..."
         plan_start = time.time()
         self._plan = transform_plan(self._T, self._cs_T, self._pi, self._m, self._backend)
+        if self._transform == "product_set":
+            try:
+                self._product_set_plan = self._get_product_set_plan()
+            except Exception:
+                self._stop_spinner() if report else None
+                raise
+            # "auto" does not pay for the speed with buffers much larger than |A|
+            limit = max(product_set.MEMORY * len(self), product_set.SMALL)
+            if auto_transform and product_set.product_set_memory(self._product_set_plan) > limit:
+                self._transform = "lu"
+                self._product_set_plan = None
         self._construction_ms += (time.time() - plan_start) * 1000
 
         # warmup JIT compiler
@@ -460,8 +514,21 @@ class Function(AbstractFunction):
 
     @property
     def backend(self) -> str:
-        """How `interp`, `eval`, `diff` and `diffT` are executed, "tube" or "blas"."""
+        """How the transforms with the triangular factors are executed, "tube" or "blas"."""
         return self._backend
+
+    @property
+    def transform(self) -> str:
+        """The algorithm behind `eval`, "lu" or "product_set"."""
+        return self._transform
+
+    def _get_product_set_plan(self) -> dict:
+        """Layout of the evaluation on product sets. The Chebyshev basis on the default
+        nodes allows the cosine transform: the nodes lie in a Chebyshev-Lobatto grid."""
+        if self._basis == "chebyshev" and self._dyadic is not None:
+            lobatto, level = self._dyadic
+            return product_set_plan(self._A, self._Vx, lobatto=lobatto, level=level)
+        return product_set_plan(self._A, self._Vx)
 
     def _check_length(self, x: np.ndarray, name: str) -> np.ndarray:
         x = np.asarray(x, dtype=np.float64)  # no copy for float64 input (the kernels never write it)
@@ -528,7 +595,8 @@ class Function(AbstractFunction):
 
         This method applies the inverse Fast Newton Transform (IFNT) to
         polynomial coefficients and returns the corresponding function values
-        on the interpolation grid.
+        on the interpolation grid. With `transform="product_set"` it applies the
+        Vandermonde matrix itself instead of its triangular factors.
 
         Parameters
         ----------
@@ -552,6 +620,8 @@ class Function(AbstractFunction):
         >>> values_rec = fun.eval(coeffs)
         """
         coefficients = self._check_length(coefficients, "coefficients")
+        if self._transform == "product_set":
+            return product_set_eval(coefficients, **self._product_set_plan)
         return transform(self._eval_factors, self._eval_lower, coefficients, **self._plan)
 
     def diff(
@@ -807,6 +877,7 @@ class Function(AbstractFunction):
             f"{'Polynomial Degree':<20} | {self._n:_}\n"
             f"{'l^p Degree':<20} | {self._p}\n"
             f"{'Backend':<20} | {self._backend}\n"
+            f"{'Transform':<20} | {self._transform}\n"
             f"{'Condition V':<20} | {self._condition_number:.2e}\n"
             f"{'Amount of Coeffs':<20} | {len(self):_}\n"
             f"{'Construction':<20} | {self._construction_ms:_.2f} ms\n"
