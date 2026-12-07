@@ -198,7 +198,8 @@ fun = Function(
 )
 ```
 
-The option `backend` chooses how `interp`, `eval`, `diff` and `diffT` are executed. Both
+The option `backend` chooses how `interp`, `diff`, `diffT`, and `eval` with
+`transform="udds"`, are executed. Both
 backends give the same results up to rounding.
 
 | `backend`          | Description                                                                                       |
@@ -206,6 +207,21 @@ backends give the same results up to rounding.
 | `"auto"` (default) | `"blas"` for spatial dimension 2 and higher, `"tube"` in one dimension.                           |
 | `"tube"`           | Applies the triangular factors tube by tube, without padding.                                     |
 | `"blas"`           | Pads the tubes and applies the factors as dense BLAS products. Faster, and uses more memory.      |
+
+The option `transform` chooses the algorithm behind `eval`; `"udds"` stands for the
+univariate divided difference scheme.
+
+| `transform`        | Description                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------- |
+| `"auto"` (default) | `"product_set"` up to dimension 2, for p = inf, and for p >= 2 up to dimension 4; else `"udds"`.  |
+|                    | Always `"udds"` if `backend="tube"` is given, or if `"product_set"` would need several times the memory. |
+| `"udds"`           | Applies the triangular factors of the Vandermonde matrix, as `backend` says.                      |
+| `"product_set"`    | Applies the Vandermonde matrix itself along every direction, on product sets around the set.      |
+
+`"product_set"` works by dense BLAS products, and for the Chebyshev basis on the default
+nodes `leja_dyadic_nodes` by fast cosine transforms where that is cheaper. Its rounding
+error does not grow with the condition numbers of the triangular factors, and it uses more
+memory than `"udds"`.
 
 ### Main methods
 
@@ -231,6 +247,7 @@ backends give the same results up to rounding.
 | `fun.grid`              | `numpy.ndarray` | Interpolation grid with shape `(fun.size, fun.spatial_dimension)`. |
 | `fun.leja_order`        | `numpy.ndarray` | Leja ordering used to order the interpolation nodes.               |
 | `fun.backend`           | `str`           | Backend in use, `"tube"` or `"blas"`.                              |
+| `fun.transform`         | `str`           | Algorithm behind `eval`, `"udds"` or `"product_set"`.              |
 
 ### Special methods
 
