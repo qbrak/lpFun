@@ -12,6 +12,11 @@ python = ">=3.9,<4.0"
 numba = ">=0.60,<0.61"
 numpy = ">=1.26,<3.0"
 scipy = ">=1.13,<2.0"
+# lets compiled code call scipy.fft: cosine transforms in interpolation="sci"
+rocket-fft = { version = ">=0.3,<0.4", optional = true }
+
+[tool.poetry.extras]
+fct = ["rocket-fft"]
 
 
 [tool.poetry.group.dev.dependencies]

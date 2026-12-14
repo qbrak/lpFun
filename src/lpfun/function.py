@@ -254,7 +254,9 @@ class Function(AbstractFunction):
             (mostly less than "udds") and is about as accurate as "udds_refine", but it is
             slower: 2 to 30 times slower than "udds" at a million coefficients. For the
             Newton basis it gains nothing over "udds". It does not use `backend` or
-            `precomputation`.
+            `precomputation`. For the Chebyshev basis on the default nodes it uses fast
+            cosine transforms for long prefix solves if the package rocket-fft is installed
+            (the extra `fct` of this package), and dense solves without it.
             The default is "udds".
 
         Raises
@@ -450,7 +452,7 @@ class Function(AbstractFunction):
             if self._transform == "product_set" or self._interpolation == "udds_refine":
                 self._product_set_plan = self._get_product_set_plan()
             if self._interpolation == "sci":
-                self._sci_plan = sci_plan(self._A, self._Vx)
+                self._sci_plan = self._get_sci_plan()
         except Exception:
             self._stop_spinner() if report else None
             raise
@@ -555,6 +557,14 @@ class Function(AbstractFunction):
             lobatto, level = self._dyadic
             return product_set_plan(self._A, self._Vx, lobatto=lobatto, level=level)
         return product_set_plan(self._A, self._Vx)
+
+    def _get_sci_plan(self) -> dict:
+        """Layout of the slice-correction interpolation. The Chebyshev basis on the default
+        nodes allows cosine transforms."""
+        if self._basis == "chebyshev" and self._dyadic is not None:
+            lobatto, level = self._dyadic
+            return sci_plan(self._A, self._Vx, level=level)
+        return sci_plan(self._A, self._Vx)
 
     def _check_length(self, x: np.ndarray, name: str) -> np.ndarray:
         x = np.asarray(x, dtype=np.float64)  # no copy for float64 input (the kernels never write it)

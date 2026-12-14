@@ -25,6 +25,13 @@ of the prefix solves; the long lengths are solved with the triangular factors of
 pivoting, and one step of iterative refinement instead (`_prefix_solve`). In three and more
 variables the completed fibres are evaluated for a window of slices at once (`WINDOW`).
 
+With the package rocket-fft installed (it lets compiled code call `scipy.fft`), for the
+Chebyshev basis on the default nodes (`level` given to the plan), the long prefix solves
+and evaluations are done by cosine transforms (`_prefix_solve_fct`, `_evaluate_fct`): the
+first N nodes lie in a Chebyshev-Lobatto grid of M = 2^j + 1 points, they are its seen
+nodes and the other M - N its unseen ones. In two variables this holds from `FCT_MIN`
+nodes in a direction on (`_interp_2d_fct`), in three and more from `FCT_MIN_MD`.
+
 Not checked: the index set is downward closed and has no index twice, V has a row and a
 column for every node, and the nodes are ordered so that every leading block of V is well
 conditioned (a Leja order).
@@ -32,8 +39,19 @@ conditioned (a Leja order).
 
 import numpy as np
 import numba as nb
+import scipy.fft
 from typing import Optional, Tuple
 from lpfun import CACHE
+from lpfun.core.grid import get_leja_dyadic_order
+
+try:
+    # rocket-fft registers numba implementations of scipy.fft: with it imported, the calls
+    # of scipy.fft inside @njit functions compile
+    import rocket_fft  # noqa: F401
+
+    ROCKET_FFT = True
+except ImportError:
+    ROCKET_FFT = False
 
 
 def njit(*args, **kwargs):
@@ -48,6 +66,10 @@ def njit(*args, **kwargs):
 # changing them at run time has no effect (and CHUNK must not be changed, `_work` reads it
 # too). The others are read at every call.
 BLAS_MIN = 48  # two variables: a matrix-vector product goes to BLAS from this size on
+FCT_MIN = 128  # two variables: a prefix solve of this many values or more is done by transforms
+# an evaluation is done by a transform above FCT_COST * M multiply-adds, M the size of its grid
+FCT_COST = 60.0
+FCT_MIN_MD = 512  # FCT_MIN in three and more variables
 SOLVE_MIN = 128  # up to two variables: the lengths from here on are solved with the factors
 SOLVE_MIN_MD = 512  # SOLVE_MIN in three and more variables
 # a product of a correction, a solve or an evaluation goes to BLAS from this many multiply-adds
@@ -61,11 +83,13 @@ TAILS = 4.0  # a correction sweeps on tails if its box has over TAILS nodes per 
 # Public functions
 
 
-def sci_plan(A: np.ndarray, V: np.ndarray) -> dict:
+def sci_plan(A: np.ndarray, V: np.ndarray, level: Optional[int] = None) -> dict:
     """O(m^2 |A| log|A|) and about 8/3 n^4 flops for the inverses
 
     Layout of the interpolation for the downward closed index set `A` in m variables, one
-    index per row in any order, with the 1D Vandermonde matrix `V`.
+    index per row in any order, with the 1D Vandermonde matrix `V`. `level` is given for
+    the Chebyshev basis on the default nodes (`lpfun.basis.nodes.leja_dyadic_level`) and
+    allows cosine transforms, see the module docstring.
 
     The plan inverts V[:L, :L] for the lengths L of the lines of `A` in every direction,
     which are the lengths of all the prefix solves (`_line_lengths`), and improves every
@@ -83,20 +107,35 @@ def sci_plan(A: np.ndarray, V: np.ndarray) -> dict:
     order : the permutation that sorts the rows of A lexicographically, or None if they
             are sorted.
     tree  : the tree of A, see `_tree`.
+    fct   : None without cosine transforms, else their arguments: the order and the level
+            of the nodes, the rows of `_omega` for the lengths solved by transforms, and
+            the thresholds `FCT_MIN` (or `FCT_MIN_MD`) and `FCT_COST`. These lengths are
+            not inverted, and no length is solved with the factors of V.
     """
     A = np.asarray(A, dtype=np.int64)
     V = np.ascontiguousarray(V, dtype=np.float64)
     order = np.lexsort(A.T[::-1])
     B = A[order]
     m = B.shape[1]
+    lengths = sorted(_line_lengths(B))
+    fct = None
+    fct_min = FCT_MIN if m == 2 else FCT_MIN_MD
+    if ROCKET_FFT and level is not None and m >= 2 and V.shape[0] >= fct_min:
+        lidx = get_leja_dyadic_order(level)
+        nodes = np.cos(lidx[: _grid_size(V.shape[0])] * np.pi / 2**level)
+        omega, offsets = _omega(nodes, V.shape[0])
+        omega, offsets = _keep_omega(omega, offsets, [L for L in lengths if L >= fct_min])
+        fct = (lidx, int(level), omega, offsets, int(fct_min), float(FCT_COST))
+        lengths = [L for L in lengths if L < fct_min]
     # the inverses of all lengths take about n^3 / 3 numbers: the long lengths are solved
-    # with the factors of V instead, unless their inverses fit in one number per index of A
+    # with the factors of V instead, unless their inverses fit in one number per index of A;
+    # with cosine transforms every length below their threshold is inverted
     solve_min = SOLVE_MIN if m <= 2 else SOLVE_MIN_MD
     W_off = np.full(V.shape[0] + 1, -1, dtype=np.int64)
     factored = []
     total = 0
-    for L in sorted(_line_lengths(B)):
-        if L < solve_min or total + L * L <= len(B):
+    for L in lengths:
+        if fct is not None or L < solve_min or total + L * L <= len(B):
             W_off[L] = total
             total += L * L
         else:
@@ -127,6 +166,7 @@ def sci_plan(A: np.ndarray, V: np.ndarray) -> dict:
         "F": F,
         "order": order,
         "tree": _tree(B),
+        "fct": fct,
     }
 
 
@@ -139,6 +179,7 @@ def sci_interp(
     F: np.ndarray,
     order: Optional[np.ndarray],
     tree: Tuple[np.ndarray, np.ndarray],
+    fct: Optional[tuple],
 ) -> np.ndarray:
     """O(m n |A|), and O(n) per number of the boxes of the corrections
 
@@ -164,7 +205,7 @@ def sci_interp(
         iw, fw, bw, buf = _work(off, n, window)
         boxes = np.empty(0)  # of the corrections: allocated when the first one needs them
         mats = (V, VT, W_flat, W_off, F)
-        _interp(k, cnt, off, result, off, iw, fw, bw, 0, 0, 0, buf, boxes, mats, window)
+        _interp(k, cnt, off, result, off, iw, fw, bw, 0, 0, 0, buf, boxes, mats, fct, window)
     if order is None:
         return result
     coefficients = np.empty_like(result)
@@ -298,7 +339,7 @@ def _tree(B: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return np.concatenate(cnt), np.asarray(off, dtype=np.int64)
 
 
-# Private functions: the kernel in two variables
+# Private functions: the kernels in two variables
 
 
 @njit(fastmath=True)
@@ -390,6 +431,90 @@ def _interp_2d(
                     for t in range(Lj):
                         acc += row[t] * fi[t]
                     ei[a] = acc
+            i -= 1
+
+
+@njit(fastmath=True)
+def _interp_2d_fct(
+    g: np.ndarray,
+    length: np.ndarray,
+    start: np.ndarray,
+    V: np.ndarray,
+    W_flat: np.ndarray,
+    W_off: np.ndarray,
+    fct: tuple,
+) -> None:
+    """O(|B| log n) for long fibres
+
+    As `_interp_2d`, with cosine transforms on the long fibres and the dense products on
+    the short ones. A completed fibre is evaluated at all the later nodes at once and the
+    values are kept: those of fibre i at the nodes length[i], ..., d - 1 at
+    table[at[i] : at[i + 1]], d n_f - |B| numbers in all. `fct` holds the arguments of the
+    transforms, see `sci_plan`; no length is solved with the factors of V here.
+    """
+    lidx, level, omega, offsets, fct_min, fct_cost = fct
+    n_f = len(length)
+    d = length[0]
+    at = np.empty(n_f + 1, dtype=np.int64)
+    at[0] = 0
+    for i in range(n_f):
+        at[i + 1] = at[i] + d - length[i]
+    table = np.empty(at[n_f])
+    rhs = np.empty(n_f)
+    # the completed fibres at the node j: coefficients in the first variable, zero below L
+    # (L does not increase)
+    z = np.zeros(n_f)
+    L = n_f
+    for j in range(d):
+        while length[L - 1] <= j:
+            L -= 1
+        for i in range(L):
+            rhs[i] = g[start[i] + j]
+        # the part of the completed fibres L, ..., n_f - 1 at the nodes 0, ..., L - 1
+        if n_f > L:
+            for i in range(L, n_f):
+                z[i] = table[at[i] + j - length[i]]
+            if n_f >= fct_min and L * (n_f - L) >= fct_cost * _grid_size(n_f):
+                part = _evaluate_fct(z, L, lidx, level)
+                for a in range(L):
+                    rhs[a] -= part[a]
+            else:
+                for a in range(L):
+                    row = V[a]
+                    acc = 0.0
+                    for i in range(L, n_f):
+                        acc += row[i] * z[i]
+                    rhs[a] -= acc
+        if L >= fct_min:
+            ej = _prefix_solve_fct(rhs[:L], lidx, level, omega, offsets)
+        else:
+            ej = np.dot(W_flat[W_off[L] : W_off[L] + L * L].reshape(L, L), rhs[:L])
+        for i in range(L):
+            g[start[i] + j] = ej[i]
+        # the fibres of length j + 1 terminate: their coefficients, and their values at the
+        # later nodes
+        Lj = j + 1
+        i = L - 1
+        while i >= 0 and length[i] == Lj:
+            ei = g[start[i] : start[i] + Lj]
+            if Lj >= fct_min:
+                ci = _prefix_solve_fct(ei, lidx, level, omega, offsets)
+            else:
+                ci = np.dot(W_flat[W_off[Lj] : W_off[Lj] + Lj * Lj].reshape(Lj, Lj), ei)
+            ei[:] = ci
+            if Lj < d:
+                later_i = table[at[i] : at[i + 1]]  # nodes Lj, ..., d - 1
+                if d >= fct_min and Lj * (d - Lj) >= fct_cost * _grid_size(d):
+                    later = _evaluate_fct(ei, d, lidx, level)
+                    for t in range(Lj, d):
+                        later_i[t - Lj] = later[t]
+                else:
+                    for t in range(Lj, d):
+                        row = V[t]
+                        acc = 0.0
+                        for a in range(Lj):
+                            acc += row[a] * ei[a]
+                        later_i[t - Lj] = acc
             i -= 1
 
 
@@ -757,15 +882,25 @@ def _solve_terminating(
     W_flat: np.ndarray,
     W_off: np.ndarray,
     F: np.ndarray,
+    fct: Optional[tuple],
 ) -> None:
-    """O(L^2) per fibre
+    """O(L^2) per fibre, O(L log L) with transforms
 
     Coefficients of the terminating `fibres`, of length L, from their values in `out`,
     written in their place. A few short fibres are solved one by one, the others in blocks
-    with BLAS; a length that is not inverted is solved by `_prefix_solve`, fibre by fibre.
+    with BLAS; a length that is not inverted is solved fibre by fibre, by `_prefix_solve`
+    or, from the threshold of the cosine transforms on (`fct` given), by
+    `_prefix_solve_fct`.
     """
     n = V.shape[0]
     n_fibres = len(fibres)
+    if fct is not None:
+        lidx, level, omega, offsets, fct_min, fct_cost = fct
+        if L >= fct_min:
+            for t in range(n_fibres):
+                at = start[fibres[t]]
+                out[at : at + L] = _prefix_solve_fct(out[at : at + L], lidx, level, omega, offsets)
+            return
     if W_off[L] < 0:
         for t in range(n_fibres):
             at = start[fibres[t]]
@@ -869,6 +1004,7 @@ def _interp(
     buf: np.ndarray,
     boxes: np.ndarray,
     mats: tuple,
+    fct: Optional[tuple],
     window: int,
 ) -> np.ndarray:
     """O(k n |B|), and the corrections, see `_correct`
@@ -884,6 +1020,8 @@ def _interp(
     boxes      : the boxes of the corrections; returned, since `_correct` may replace it by
                  a larger array.
     mats       : V, VT, W_flat, W_off, F of `sci_plan`.
+    fct        : None, or the arguments of the cosine transforms of `sci_plan`; with None
+                 the code of the transforms is not compiled.
     window     : number of slices for which the completed fibres are evaluated at once.
     """
     V, VT, W_flat, W_off, F = mats
@@ -895,6 +1033,11 @@ def _interp(
         start[0] = 0
         for f in range(n_f):
             start[f + 1] = start[f] + length[f]
+        if fct is not None:
+            lidx, level, omega, offsets, fct_min, fct_cost = fct
+            if max(n_f, length[0]) >= fct_min:
+                _interp_2d_fct(out, length, start, V, W_flat, W_off, fct)
+                return boxes
         _interp_2d(out, length, start, V, W_flat, W_off, F)
         return boxes
     n = V.shape[0]
@@ -975,6 +1118,7 @@ def _interp(
             buf,
             boxes,
             mats,
+            fct,
             window,
         )
         t = 0
@@ -988,7 +1132,228 @@ def _interp(
         L = j + 1
         terminating = by_length[first[L] : first[L + 1]]
         if len(terminating) > 0:
-            _solve_terminating(terminating, L, start, out, buf, V, W_flat, W_off, F)
+            _solve_terminating(terminating, L, start, out, buf, V, W_flat, W_off, F, fct)
             if L < j1:
                 _evaluate(terminating, L, L, j0, j1, start, out, table, buf, V)
     return boxes
+
+
+# Private functions: cosine transforms (Chebyshev basis on the default nodes)
+
+
+@njit
+def _grid_size(N: int) -> int:
+    """O(log N)
+
+    The smallest M = 2^j + 1 that is not below N: the size of the Chebyshev-Lobatto grid
+    that holds the first N default nodes (2^`leja_dyadic_level`(N) + 1).
+    """
+    M = 2
+    while M < N:
+        M = 2 * M - 1
+    return M
+
+
+@njit
+def _grid_positions(lidx: np.ndarray, level: int, N: int) -> np.ndarray:
+    """O(M), M = _grid_size(N)
+
+    Positions of the first M default nodes in the grid of M points: node i is
+    cos(l_i pi / (M - 1)), l_i the i-th entry of the result. `lidx` holds the positions in
+    the grid of degree 2^level, see `lpfun.core.grid.get_leja_dyadic_order`.
+    """
+    M = _grid_size(N)
+    return lidx[:M] // (2**level // (M - 1))
+
+
+@njit
+def _omega(nodes: np.ndarray, N_max: int) -> Tuple[np.ndarray, np.ndarray]:
+    """O(N_max^2)
+
+    Nodal polynomial of the unseen nodes for every N = 1, ..., N_max. For N in the grid of
+    M points with the seen nodes nodes[:N] and the unseen nodes U = nodes[N:M],
+
+        Omega(x) = prod_{u in U} 2 (x - u).
+
+    Returns (omega, offsets). The row of N is omega[offsets[N] : offsets[N + 1]], of length
+    M: its first N entries are Omega at the seen nodes, the others Omega' at the unseen
+    nodes. `nodes` holds the default nodes of the whole grid of N_max.
+
+    Going from N to N - 1 makes the node u = nodes[N - 1] unseen, so Omega gains the factor
+    2 (x - u): its values at the seen nodes and its derivative at the unseen nodes are
+    multiplied by 2 (x - u), and the derivative at u itself is twice the former value.
+    """
+    offsets = np.zeros(N_max + 2, dtype=np.int64)
+    for N in range(1, N_max + 1):
+        offsets[N + 1] = offsets[N] + _grid_size(N)
+    omega = np.empty(offsets[N_max + 1], dtype=np.float64)
+    M = 2
+    while M <= _grid_size(N_max):
+        N_lo = (M - 1) // 2 + 2 if M > 2 else 1  # the smallest N of this grid
+        row = np.ones(M, dtype=np.float64)
+        if M <= N_max:
+            omega[offsets[M] : offsets[M + 1]] = row
+        for N in range(M, N_lo, -1):
+            u = nodes[N - 1]
+            for i in range(M):
+                if i != N - 1:
+                    row[i] *= 2.0 * (nodes[i] - u)
+            row[N - 1] *= 2.0
+            if N - 1 <= N_max:
+                omega[offsets[N - 1] : offsets[N]] = row
+        M = 2 * M - 1
+    return omega, offsets
+
+
+def _keep_omega(omega: np.ndarray, offsets: np.ndarray, lengths: list) -> tuple:
+    """O(size of the rows kept)
+
+    The rows of `_omega` for the given lengths alone, the only ones the transforms read,
+    with their offsets. The rows are laid out by increasing length, so the end of the row
+    of N is also the start of the row of N + 1 where both are kept.
+    """
+    kept = np.zeros_like(offsets)
+    total = 0
+    for N in sorted(lengths):
+        M = _grid_size(N)
+        kept[N] = total
+        kept[N + 1] = total + M
+        total += M
+    rows = np.empty(total)
+    for N in lengths:
+        rows[kept[N] : kept[N + 1]] = omega[offsets[N] : offsets[N + 1]]
+    return rows, kept
+
+
+@njit
+def _chebyshev_derivative(a: np.ndarray) -> np.ndarray:
+    """O(n)
+
+    Coefficients b of the derivative of sum_k a_k T_k, of the same length:
+    b_{k-1} = b_{k+1} + 2 k a_k for k = n, ..., 1, and b_0 halved.
+    """
+    n = a.shape[0] - 1
+    b = np.zeros(n + 1, dtype=np.float64)
+    b[n - 1] = 2 * n * a[n]
+    for k in range(n - 1, 0, -1):
+        b[k - 1] = b[k + 1] + 2 * k * a[k]
+    b[0] *= 0.5
+    return b
+
+
+@njit
+def _values(w: np.ndarray, lob: np.ndarray) -> np.ndarray:
+    """O(M log M)
+
+    Values at the M nodes of the grid of the polynomial with the M coefficients `w`,
+    which are overwritten.
+    """
+    M = w.shape[0]
+    for k in range(1, M - 1):
+        w[k] *= 0.5
+    w = scipy.fft.dct(w, type=1, overwrite_x=True)
+    v = np.empty(M, dtype=np.float64)
+    for i in range(M):
+        v[i] = w[lob[i]]
+    return v
+
+
+@njit
+def _coefficients(f: np.ndarray, lob: np.ndarray) -> np.ndarray:
+    """O(M log M)
+
+    Coefficients of the polynomial with the values `f` at the M nodes of the grid; the
+    inverse of `_values`.
+    """
+    M = f.shape[0]
+    v = np.empty(M, dtype=np.float64)
+    for i in range(M):
+        v[lob[i]] = f[i]
+    a = scipy.fft.idct(v, type=1, overwrite_x=True)
+    for k in range(1, M - 1):
+        a[k] *= 2.0
+    return a
+
+
+@njit
+def _prefix_solve_fct_once(
+    f: np.ndarray,
+    N: int,
+    M: int,
+    lob: np.ndarray,
+    om_seen: np.ndarray,
+    om_unseen: np.ndarray,
+) -> np.ndarray:
+    """O(M log M)
+
+    The three transforms of `_prefix_solve_fct`: all M coefficients, the last M - N of
+    them zero up to rounding.
+    """
+    h = np.zeros(M, dtype=np.float64)
+    for i in range(N):
+        h[i] = f[i] * om_seen[i]
+    a = _coefficients(h, lob)  # of p * Omega
+    d = _values(_chebyshev_derivative(a), lob)  # its derivative at the nodes of the grid
+    for i in range(N):
+        h[i] = f[i]
+    for u in range(M - N):
+        h[N + u] = d[N + u] / om_unseen[u]  # p at the unseen nodes
+    return _coefficients(h, lob)
+
+
+@njit
+def _prefix_solve_fct(
+    f: np.ndarray,
+    lidx: np.ndarray,
+    level: int,
+    omega: np.ndarray,
+    offsets: np.ndarray,
+) -> np.ndarray:
+    """O(M log M), M = _grid_size(N)
+
+    Chebyshev coefficients of the polynomial p of degree below N with the values `f` at
+    the first N default nodes, the seen ones of the M nodes of their grid; `f` is not
+    written. With Omega the nodal polynomial of the unseen nodes (`_omega`), p Omega has
+    a degree below M, the values f Omega at the seen nodes and 0 at the unseen ones: one
+    transform gives its coefficients. Its derivative at an unseen node u is p(u) Omega'(u),
+    which gives p(u): a second transform. A third one takes the values of p at all M nodes
+    to its coefficients. One step of iterative refinement follows.
+    """
+    N = f.shape[0]
+    M = _grid_size(N)
+    lob = _grid_positions(lidx, level, N)
+    if M == N:
+        return _coefficients(f, lob)
+    om_seen = omega[offsets[N] : offsets[N] + N]
+    om_unseen = omega[offsets[N] + N : offsets[N + 1]]
+    c = _prefix_solve_fct_once(f, N, M, lob, om_seen, om_unseen)
+    w = np.zeros(M, dtype=np.float64)
+    w[:N] = c[:N]
+    r = _values(w, lob)
+    for i in range(N):
+        r[i] = f[i] - r[i]
+    d = _prefix_solve_fct_once(r[:N], N, M, lob, om_seen, om_unseen)
+    for i in range(N):
+        c[i] += d[i]
+    return c[:N]
+
+
+@njit
+def _evaluate_fct(c: np.ndarray, K: int, lidx: np.ndarray, level: int) -> np.ndarray:
+    """O(M log M), M = _grid_size(max(L, K))
+
+    Values at the first K default nodes of the polynomial with the L Chebyshev
+    coefficients `c`, by one transform.
+    """
+    L = c.shape[0]
+    M = _grid_size(max(L, K))
+    lob = _grid_positions(lidx, level, max(L, K))
+    # sum_k c_k cos(k l pi / (M - 1)): the DCT-I counts the inner coefficients twice
+    w = np.zeros(M, dtype=np.float64)
+    for k in range(L):
+        w[k] = c[k] if (k == 0 or k == M - 1) else 0.5 * c[k]
+    w = scipy.fft.dct(w, type=1, overwrite_x=True)
+    v = np.empty(K, dtype=np.float64)
+    for i in range(K):
+        v[i] = w[lob[i]]
+    return v

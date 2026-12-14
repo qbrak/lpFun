@@ -233,7 +233,9 @@ The option `interpolation` chooses the algorithm behind `interp`.
 
 `"udds_refine"` removes most of the rounding error of the triangular factors, at the cost of
 a second interpolation and one evaluation. `"sci"` is about as accurate with a fraction of
-the memory, and is slower than `"udds"`.
+the memory, and is slower than `"udds"`. For the Chebyshev basis on the default nodes its
+long prefix solves use fast cosine transforms if the package rocket-fft is installed
+(`pip install rocket-fft`).
 
 ### Main methods
 
