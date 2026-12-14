@@ -223,6 +223,16 @@ nodes `leja_dyadic_nodes` by fast cosine transforms where that is cheaper. Its r
 error does not grow with the condition numbers of the triangular factors, and it uses more
 memory than `"udds"`.
 
+The option `interpolation` chooses the algorithm behind `interp`.
+
+| `interpolation`    | Description                                                                                    |
+| ------------------ | ---------------------------------------------------------------------------------------------- |
+| `"udds"` (default) | Applies the inverses of the triangular factors, as `backend` says.                             |
+| `"udds_refine"`    | `"udds"` and one step of iterative refinement, the residual evaluated as `"product_set"` does. |
+
+`"udds_refine"` removes most of the rounding error of the triangular factors, at the cost of
+a second interpolation and one evaluation.
+
 ### Main methods
 
 | Task                               | Method                                | Description                                                                         |
@@ -248,6 +258,7 @@ memory than `"udds"`.
 | `fun.leja_order`        | `numpy.ndarray` | Leja ordering used to order the interpolation nodes.               |
 | `fun.backend`           | `str`           | Backend in use, `"tube"` or `"blas"`.                              |
 | `fun.transform`         | `str`           | Algorithm behind `eval`, `"udds"` or `"product_set"`.              |
+| `fun.interpolation`     | `str`           | Algorithm behind `interp`, `"udds"` or `"udds_refine"`.            |
 
 ### Special methods
 
