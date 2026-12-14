@@ -162,6 +162,7 @@ class Function(AbstractFunction):
         report: bool = True,
         backend: Literal["auto", "tube", "blas"] = "auto",
         transform: Literal["auto", "lu", "product_set"] = "auto",
+        interpolation: Literal["lu", "lu_refine"] = "lu",
     ):
         """
         Initialize the `Function` object for multivariate polynomial interpolation on quasi-tensorial grids.
@@ -236,13 +237,24 @@ class Function(AbstractFunction):
             and if the buffers of "product_set" would hold more than 3.5 times as many
             entries as there are coefficients (`lpfun.core.product_set.MEMORY`).
             The default is "auto".
+        interpolation : str, optional
+            The algorithm behind `interp`; `eval`, `diff` and `diffT` do not depend on it.
+            "lu" applies the inverses of the triangular factors of the 1D Vandermonde
+            matrix along every direction, executed as `backend` says.
+            "lu_refine" is "lu" followed by one step of iterative refinement: the residual
+            of the coefficients, evaluated as "product_set" does whatever `transform` is,
+            is interpolated and added to them. It costs two interpolations and one
+            evaluation, with the buffers and the restriction of "product_set"; the buffers
+            grow with m for thin index sets, and the memory limit of `transform="auto"`
+            does not apply to them.
+            The default is "lu".
 
         Raises
         ------
         ValueError
             If the dimension of the polynomial space exceeds `threshold`.
         ValueError
-            If `basis`, `backend` or `transform` is invalid.
+            If `basis`, `backend`, `transform` or `interpolation` is invalid.
         ValueError
             If `spatial_dimension`, `polynomial_degree` or `lp_degree` is out of range, or
             if `nodes` does not return n + 1 distinct nodes.
@@ -286,6 +298,10 @@ class Function(AbstractFunction):
         if not transform in ["auto", "lu", "product_set"]:
             self._stop_spinner() if report else None
             raise ValueError("Invalid choice for transform.")
+        if not interpolation in ["lu", "lu_refine"]:
+            self._stop_spinner() if report else None
+            raise ValueError("Invalid choice for interpolation.")
+        self._interpolation = str(interpolation)
         auto_transform = transform == "auto"
         if auto_transform:
             # "product_set" where its product sets stay small: they grow with m, faster on
@@ -418,17 +434,22 @@ class Function(AbstractFunction):
         self._spinner_label = "Constructing transform plan..."
         plan_start = time.time()
         self._plan = transform_plan(self._T, self._cs_T, self._pi, self._m, self._backend)
-        if self._transform == "product_set":
+        # layout of the evaluation on product sets, for `eval` or for the residual of the
+        # refined `interp`
+        self._product_set_plan = None
+        if self._transform == "product_set" or self._interpolation == "lu_refine":
             try:
                 self._product_set_plan = self._get_product_set_plan()
             except Exception:
                 self._stop_spinner() if report else None
                 raise
+        if auto_transform and self._transform == "product_set":
             # "auto" does not pay for the speed with buffers much larger than |A|
             limit = max(product_set.MEMORY * len(self), product_set.SMALL)
-            if auto_transform and product_set.product_set_memory(self._product_set_plan) > limit:
+            if product_set.product_set_memory(self._product_set_plan) > limit:
                 self._transform = "lu"
-                self._product_set_plan = None
+                if self._interpolation != "lu_refine":
+                    self._product_set_plan = None
         self._construction_ms += (time.time() - plan_start) * 1000
 
         # warmup JIT compiler
@@ -511,6 +532,11 @@ class Function(AbstractFunction):
         """The algorithm behind `eval`, "lu" or "product_set"."""
         return self._transform
 
+    @property
+    def interpolation(self) -> str:
+        """The algorithm behind `interp`, "lu" or "lu_refine"."""
+        return self._interpolation
+
     def _get_product_set_plan(self) -> dict:
         """Layout of the evaluation on product sets. The Chebyshev basis on the default
         nodes allows the cosine transform: the nodes lie in a Chebyshev-Lobatto grid."""
@@ -547,6 +573,7 @@ class Function(AbstractFunction):
         This method applies the Fast Newton Transform (FNT) to function values
         sampled on the interpolation grid and returns the corresponding coefficients
         in the chosen polynomial basis.
+        With `interpolation="lu_refine"` one step of iterative refinement follows.
 
         Parameters
         ----------
@@ -570,6 +597,15 @@ class Function(AbstractFunction):
         >>> coeffs = fun.interp(values)
         """
         function_values = self._check_length(function_values, "function_values")
+        coefficients = self._interp(function_values)
+        if self._interpolation == "lu_refine":
+            # one step of iterative refinement, the residual by the evaluation on product sets
+            values = product_set_eval(coefficients, **self._product_set_plan)
+            coefficients += self._interp(function_values - values)
+        return coefficients
+
+    def _interp(self, function_values: np.ndarray) -> np.ndarray:
+        """Coefficients of the interpolant by the transform with the triangular factors."""
         if self._interp_solve:
             return itransform(
                 self._interp_factors, self._interp_lower, function_values, **self._plan
@@ -867,6 +903,7 @@ class Function(AbstractFunction):
             f"{'l^p Degree':<20} | {self._p}\n"
             f"{'Backend':<20} | {self._backend}\n"
             f"{'Transform':<20} | {self._transform}\n"
+            f"{'Interpolation':<20} | {self._interpolation}\n"
             f"{'Condition V':<20} | {self._condition_number:.2e}\n"
             f"{'Amount of Coeffs':<20} | {len(self):_}\n"
             f"{'Construction':<20} | {self._construction_ms:_.2f} ms\n"
