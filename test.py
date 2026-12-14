@@ -1458,3 +1458,280 @@ def test_sci_function(ba: str, pr: bool):
         got = fun.interp(f)
         np.testing.assert_allclose(got, c, rtol=0, atol=1e-12 * np.abs(c).max())
         np.testing.assert_allclose(fun.eval(got), f, rtol=0, atol=1e-12)
+
+
+# Cosine transforms in the slice-correction interpolation (need the package rocket-fft)
+
+rocket_fft = pytest.mark.skipif(
+    not lpfun.core.sci.ROCKET_FFT, reason="rocket-fft is not installed"
+)
+
+
+@rocket_fft
+@pytest.mark.parametrize("N", [1, 2, 3, 4, 5, 6, 9, 10, 17, 33, 34, 100])
+def test_sci_fct_grid(N: int):
+    from lpfun.core import sci
+
+    M = sci._grid_size(N)
+    assert M >= N and M - 1 == 1 << int(np.log2(M - 1)) and (M == 2 or (M - 1) // 2 + 1 < N)
+    # the first N default nodes are nodes of the Chebyshev-Lobatto grid of M points
+    level = lpfun.basis.nodes.leja_dyadic_level(N)
+    lidx = lpfun.core.grid.get_leja_dyadic_order(level)
+    lob = sci._grid_positions(lidx, level, N)
+    x = lpfun.basis.nodes.leja_dyadic_nodes(M)
+    np.testing.assert_allclose(np.cos(lob[:N] * np.pi / (M - 1)), x[:N], rtol=0, atol=1e-15)
+
+
+sizes = [(1, 1), (1, 9), (9, 1), (5, 5), (7, 12), (12, 7), (33, 33), (20, 70), (70, 20)]
+
+
+@rocket_fft
+@pytest.mark.parametrize("L, K", sizes)
+def test_sci_fct_evaluate(L: int, K: int):
+    # L coefficients at the first K nodes, by a transform, against the matrix
+    from lpfun.core import sci
+
+    size = max(L, K)
+    level = lpfun.basis.nodes.leja_dyadic_level(size)
+    lidx = lpfun.core.grid.get_leja_dyadic_order(level)
+    V = np.cos((np.outer(lidx, np.arange(len(lidx))) % (2 << level)) * np.pi / (1 << level))
+    c = np.random.default_rng(L * 100 + K).uniform(-1, 1, L)
+    got = sci._evaluate_fct(c, K, lidx, level)
+    np.testing.assert_allclose(got, V[:K, :L] @ c, rtol=0, atol=1e-13 * L)
+
+
+@rocket_fft
+@pytest.mark.parametrize("N", [1, 2, 3, 4, 5, 6, 9, 12, 17, 20, 33, 50, 65, 100, 130, 300, 600])
+def test_sci_fct_prefix_solve(N: int):
+    # N values at the first N nodes, by transforms: the coefficients to a few units of
+    # rounding, also for long lengths (which they are only with the refinement step)
+    from lpfun.core import sci
+
+    level = lpfun.basis.nodes.leja_dyadic_level(N)
+    lidx = lpfun.core.grid.get_leja_dyadic_order(level)
+    V = np.cos((np.outer(lidx, np.arange(len(lidx))) % (2 << level)) * np.pi / (1 << level))
+    omega, offsets = sci._omega(lpfun.basis.nodes.leja_dyadic_nodes(sci._grid_size(N)), N)
+    c = np.random.default_rng(N).uniform(-1, 1, N)
+    f = V[:N, :N] @ c
+    f_before = f.copy()
+    got = sci._prefix_solve_fct(f, lidx, level, omega, offsets)
+    np.testing.assert_allclose(got, c, rtol=0, atol=2e-14)
+    np.testing.assert_array_equal(f, f_before)
+    # the nodal polynomial of the unseen nodes, and its derivative there
+    x = lpfun.basis.nodes.leja_dyadic_nodes(sci._grid_size(N))
+    row = omega[offsets[N] : offsets[N + 1]]
+    for i in range(N):
+        np.testing.assert_allclose(row[i], np.prod(2.0 * (x[i] - x[N:])), rtol=1e-12)
+    for i in range(N, len(x)):
+        others = np.delete(x[N:], i - N)
+        np.testing.assert_allclose(row[i], 2.0 * np.prod(2.0 * (x[i] - others)), rtol=1e-12)
+
+
+@rocket_fft
+def test_sci_fct_two_variables(monkeypatch):
+    # two variables, Chebyshev basis on the default nodes: cosine transforms on the long
+    # fibres, against the dense kernels alone
+    from lpfun.core import sci
+
+    for n, p in [(40, 2.0), (37, 1.0), (33, np.inf)]:
+        monkeypatch.setattr(sci, "FCT_MIN", 10**6)
+        dense = lpfun.Function(2, n, p, basis="chebyshev", interpolation="sci", **KW)
+        assert dense._sci_plan["fct"] is None
+        f = np.random.default_rng(n).uniform(-1, 1, len(dense))
+        ref = dense.interp(f)
+        for fct_min, cost in ((8, 0.0), (8, 60.0), (20, 1.0)):
+            monkeypatch.setattr(sci, "FCT_MIN", fct_min)
+            monkeypatch.setattr(sci, "FCT_COST", cost)
+            fun = lpfun.Function(2, n, p, basis="chebyshev", interpolation="sci", **KW)
+            plan = fun._sci_plan
+            # Omega only for the long lines, inverses only for the short ones, no factors
+            long = [L for L in sci._line_lengths(fun._A) if L >= fct_min]
+            lidx, level, omega, offsets, plan_min, plan_cost = plan["fct"]
+            assert len(omega) == sum(sci._grid_size(L) for L in long)
+            assert (plan_min, plan_cost) == (fct_min, cost)
+            assert all(plan["W_off"][L] < 0 for L in long) and plan["F"].size == 0
+            f_before = f.copy()
+            got = fun.interp(f)
+            np.testing.assert_array_equal(f, f_before)  # the kernels work on a copy
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+            np.testing.assert_allclose(fun.eval(got), f, rtol=0, atol=1e-12 * np.abs(f).max() * n)
+    # other bases and nodes keep the dense kernels, and so does a missing rocket-fft
+    monkeypatch.setattr(sci, "FCT_MIN", 8)
+    cheb2nd = lpfun.basis.nodes.cheb2nd_nodes
+    fun = lpfun.Function(2, 20, basis="legendre", interpolation="sci", **KW)
+    assert fun._sci_plan["fct"] is None
+    fun = lpfun.Function(2, 20, basis="chebyshev", nodes=cheb2nd, interpolation="sci", **KW)
+    assert fun._sci_plan["fct"] is None
+    monkeypatch.setattr(sci, "ROCKET_FFT", False)
+    fun = lpfun.Function(2, 20, basis="chebyshev", interpolation="sci", **KW)
+    assert fun._sci_plan["fct"] is None
+
+
+@rocket_fft
+def test_sci_fct_more_variables(monkeypatch):
+    # three and four variables: transforms in the index sets in two variables at the
+    # bottom and on the long fibres above, against the dense kernels alone
+    from lpfun.core import sci
+
+    for m, n, p in [(3, 14, 2.0), (3, 12, np.inf), (3, 16, 1.0), (4, 9, 2.0)]:
+        monkeypatch.setattr(sci, "FCT_MIN_MD", 10**6)
+        dense = lpfun.Function(m, n, p, basis="chebyshev", interpolation="sci", **KW)
+        f = np.random.default_rng(n).uniform(-1, 1, len(dense))
+        ref = dense.interp(f)
+        for fct_min, cost in ((4, 0.0), (6, 60.0)):
+            monkeypatch.setattr(sci, "FCT_MIN_MD", fct_min)
+            monkeypatch.setattr(sci, "FCT_COST", cost)
+            fun = lpfun.Function(m, n, p, basis="chebyshev", interpolation="sci", **KW)
+            assert fun._sci_plan["fct"] is not None
+            got = fun.interp(f)
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+
+
+def test_sci_without_rocket_fft():
+    # in a process where rocket-fft cannot be imported, the plan has no transforms and the
+    # compiled kernels do not need them
+    import os, subprocess, sys, tempfile
+
+    code = (
+        "import sys; sys.modules['rocket_fft'] = None\n"
+        "import numpy as np, lpfun\n"
+        "assert lpfun.core.sci.ROCKET_FFT is False\n"
+        "for m, n in ((2, 140), (3, 12)):\n"
+        "    kw = dict(basis='chebyshev', precompilation=False, report=False)\n"
+        "    fun = lpfun.Function(m, n, interpolation='sci', **kw)\n"
+        "    assert fun._sci_plan['fct'] is None\n"
+        "    f = np.random.default_rng(0).uniform(-1, 1, len(fun))\n"
+        "    c = lpfun.Function(m, n, interpolation='lu_refine', **kw).interp(f)\n"
+        "    assert np.abs(fun.interp(f) - c).max() < 1e-11 * np.abs(c).max()\n"
+    )
+    with tempfile.TemporaryDirectory() as cache:
+        env = dict(os.environ, NUMBA_CACHE_DIR=cache)
+        command = [sys.executable, "-c", code]
+        done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-2000:]
+
+
+@rocket_fft
+def test_sci_fct_long_in_one_direction(monkeypatch):
+    # index sets that are long in one direction only (two variables: few long fibres, many
+    # short ones) and sets in three variables with fibres on both sides of the threshold,
+    # against the reference
+    from lpfun.core import sci
+
+    monkeypatch.setattr(sci, "FCT_MIN", 8)
+    monkeypatch.setattr(sci, "FCT_MIN_MD", 8)
+    # with transforms no length is solved with the factors of V, also not a short one
+    monkeypatch.setattr(sci, "SOLVE_MIN", 2)
+    monkeypatch.setattr(sci, "SOLVE_MIN_MD", 2)
+    one = lpfun.Function(1, 19, basis="chebyshev", **KW)
+    V, level = one._Vx, one._dyadic[1]
+    rng = np.random.default_rng(5)
+    grid2 = np.indices((20, 20)).reshape(2, -1).T
+    grid3 = np.indices((20, 20, 20)).reshape(3, -1).T
+    sets = [
+        grid2[(grid2[:, 0] < 3)],  # 3 fibres of length 20
+        grid2[(grid2[:, 1] < 3)],  # 20 fibres of length 3
+        grid2[(grid2[:, 0] < 8) & (grid2[:, 1] < 7)],  # the threshold in one direction
+        grid2[(grid2[:, 0] < 7) & (grid2[:, 1] < 8)],
+        grid2[(grid2[:, 0] < 2) | (grid2[:, 1] < 3)],
+        grid2[(grid2[:, 0] < 9) & (grid2[:, 1] < 17) | (grid2[:, 1] < 5)],  # bucket sizes
+        # thin: the inverses of the short lengths are more numbers than the set has indices
+        grid2[grid2[:, 1] < np.array([20, 7, 6, 5, 4, 3, 2, 1] + [0] * 12)[grid2[:, 0]]],
+        _union_of_boxes(rng, 2, 20),
+        grid3[(np.sort(grid3, axis=1)[:, 1] < 2)],  # three long lines, thin
+        grid3[(grid3[:, 0] < 2) & (grid3[:, 1] < 3)],  # long fibres on a short section
+        grid3[(grid3[:, 2] < 2) & (grid3[:, 1] < 3)],  # short fibres on a long section
+        grid3[(grid3[:, 0] < 8) & (grid3[:, 1] < 4) & (grid3[:, 2] < 9)],
+        _union_of_boxes(rng, 3, 12),
+    ]
+    for A in sets:
+        f = rng.uniform(-1, 1, len(A))
+        plan = sci.sci_plan(A, V, level=level)
+        assert plan["fct"] is not None and plan["F"].size == 0
+        long = [L for L in sci._line_lengths(A) if L >= 8]
+        assert all(plan["W_off"][L] < 0 for L in long)
+        ref = _sci_reference(A, f, V)
+        np.testing.assert_allclose(sci.sci_interp(f, **plan), ref, rtol=0, atol=1e-12)
+        dense = sci.sci_interp(f, **sci.sci_plan(A, V))
+        np.testing.assert_allclose(sci.sci_interp(f, **plan), dense, rtol=0, atol=1e-13)
+
+
+@rocket_fft
+def test_sci_fct_paths(sci_python, monkeypatch):
+    # which solves and evaluations go to the transforms, counted on the kernels as plain
+    # Python: two variables, 12 fibres of the lengths 12, ..., 1
+    sci = sci_python
+    solved, evaluated = [], []
+    prefix_solve, evaluate = sci._prefix_solve_fct, sci._evaluate_fct
+
+    def spy_solve(f, *args):
+        solved.append(len(f))
+        return prefix_solve(f, *args)
+
+    def spy_eval(c, K, *args):
+        evaluated.append((len(c), K))
+        return evaluate(c, K, *args)
+
+    monkeypatch.setattr(sci, "_prefix_solve_fct", spy_solve)
+    monkeypatch.setattr(sci, "_evaluate_fct", spy_eval)
+    monkeypatch.setattr(sci, "FCT_MIN", 8)
+    fun = lpfun.Function(2, 11, 1.0, basis="chebyshev", interpolation="sci", **KW)
+    f = np.random.default_rng(0).uniform(-1, 1, len(fun))
+    # the active fibres of the slices 0, ..., 4 and the fibres of the lengths 8, ..., 12
+    long = sorted([12, 11, 10, 9, 8] * 2)
+    # slice j: 12 - j active fibres; the fibre of length l at the nodes l, ..., 11
+    part = [(12, 12 - j) for j in range(1, 12)]
+    later = [(l, 12) for l in range(1, 12)]
+    for cost, expected in [
+        (0.0, part + later),
+        (1e9, []),
+        # 17 = _grid_size(12): transforms where L (12 - L) >= 34, L = 5, 6, 7
+        (2.0, [(12, L) for L in (5, 6, 7)] + [(l, 12) for l in (5, 6, 7)]),
+    ]:
+        monkeypatch.setattr(sci, "FCT_COST", cost)
+        fun = lpfun.Function(2, 11, 1.0, basis="chebyshev", interpolation="sci", **KW)
+        del solved[:], evaluated[:]
+        fun.interp(f)
+        assert sorted(solved) == long
+        assert sorted(evaluated) == sorted(expected)
+    # three variables: the threshold is FCT_MIN_MD, also in the sections in two variables
+    monkeypatch.setattr(sci, "FCT_MIN_MD", 10)
+    monkeypatch.setattr(sci, "FCT_COST", 1e9)
+    fun = lpfun.Function(3, 11, 1.0, basis="chebyshev", interpolation="sci", **KW)
+    del solved[:]
+    fun.interp(np.random.default_rng(1).uniform(-1, 1, len(fun)))
+    # sections with 12, 11, 10 fibres: active fibres 12, 11, 10 | 11, 10 | 10 and as many
+    # fibres in them; above, 3 + 2 + 1 fibres of the lengths 12, 11, 10 in the last variable
+    assert sorted(solved) == sorted([12, 11, 10, 11, 10, 10] * 2 + [12] * 1 + [11] * 2 + [10] * 3)
+
+
+@rocket_fft
+def test_sci_fct_defaults():
+    # the thresholds as they are: transforms from 128 nodes in two variables and from 512
+    # in three, against interp with refinement
+    from lpfun.core import sci
+
+    for n, p in [(127, np.inf), (140, 1.0), (140, 2.0)]:
+        fun = lpfun.Function(2, n, p, basis="chebyshev", interpolation="sci", **KW)
+        assert fun._sci_plan["fct"][4:] == (128, 60.0)
+        f = np.random.default_rng(n).uniform(-1, 1, len(fun))
+        lu = lpfun.Function(2, n, p, basis="chebyshev", interpolation="lu_refine", **KW)
+        ref = lu.interp(f)
+        np.testing.assert_allclose(fun.interp(f), ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+    fun = lpfun.Function(2, 126, np.inf, basis="chebyshev", interpolation="sci", **KW)
+    assert fun._sci_plan["fct"] is None
+    # one variable: never
+    fun = lpfun.Function(1, 520, basis="chebyshev", interpolation="sci", **KW)
+    assert fun._sci_plan["fct"] is None and fun._sci_plan["F"].shape == (521, 521)
+    # three variables: three lines of 520 indices and a small box
+    one = lpfun.Function(1, 519, basis="chebyshev", **KW)
+    V, level = one._Vx, one._dyadic[1]
+    box = np.indices((4, 4, 4)).reshape(3, -1).T
+    assert sci.sci_plan(box, V[:511, :511], level=level)["fct"] is None
+    line = np.c_[np.arange(4, 520), np.zeros((516, 2), dtype=np.int64)]
+    A = np.concatenate([box] + [np.roll(line, s, axis=1) for s in range(3)])
+    plan = sci.sci_plan(A, V, level=level)
+    assert plan["fct"][4:] == (512, 60.0) and plan["W_off"][520] < 0 and plan["W_off"][4] >= 0
+    f = np.random.default_rng(3).uniform(-1, 1, len(A))
+    ref = _sci_reference(A, f, V)
+    np.testing.assert_allclose(sci.sci_interp(f, **plan), ref, rtol=0, atol=1e-12)

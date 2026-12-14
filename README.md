@@ -232,7 +232,9 @@ The option `interpolation` chooses the algorithm behind `interp`.
 
 `"lu_refine"` removes most of the rounding error of the triangular factors, at the cost of
 a second interpolation and one evaluation. `"sci"` is about as accurate with a fraction of
-the memory, and is slower than `"lu"`.
+the memory, and is slower than `"lu"`. For the Chebyshev basis on the default nodes its
+long prefix solves use fast cosine transforms if the package rocket-fft is installed
+(`pip install rocket-fft`).
 
 ### Main methods
 
