@@ -999,3 +999,462 @@ def test_input_length_checked(T: str):
         with pytest.raises(ValueError):
             fun.diffT(bad, 0)
     assert fun.interp(list(np.ones(len(fun)))).shape == (len(fun),)
+
+
+# Slice-correction interpolation (interpolation="sci")
+
+
+def _sci_reference(B: np.ndarray, g: np.ndarray, V: np.ndarray) -> np.ndarray:
+    """Slice-correction interpolation as it is written, in NumPy, with dense corrections
+    and solves: the coefficients on the downward closed index set B (rows in any order)
+    from the values g."""
+    if B.shape[1] == 1:
+        L = len(B)
+        return np.linalg.solve(V[:L, :L], g[np.argsort(B[:, 0])])[B[:, 0]]
+    fibres, fibre = np.unique(B[:, :-1], axis=0, return_inverse=True)
+    fibre, last = fibre.ravel(), B[:, -1]
+    length = np.bincount(fibre)
+    d = length.max()
+    at = np.zeros((len(fibres), d), dtype=np.int64)
+    at[fibre, last] = np.arange(len(B))
+    E = np.zeros((len(fibres), d))  # the values of the fibres at their own nodes
+    C = np.zeros((len(fibres), d))  # the coefficients of the fibres
+    for j in range(d):
+        active, completed = np.flatnonzero(length > j), np.flatnonzero(length <= j)
+        g_j = g[at[active, j]]
+        if len(completed) > 0:
+            z = C[completed] @ V[j, :d]
+            M = np.ones((len(active), len(completed)))
+            for i in range(B.shape[1] - 1):
+                M *= V[fibres[active, i][:, None], fibres[completed, i][None, :]]
+            g_j = g_j - M @ z
+        E[active, j] = _sci_reference(fibres[active], g_j, V)
+        for f in np.flatnonzero(length == j + 1):
+            C[f, : j + 1] = np.linalg.solve(V[: j + 1, : j + 1], E[f, : j + 1])
+    return C[fibre, last]
+
+
+def _union_of_boxes(rng, m: int, side: int) -> np.ndarray:
+    """A downward closed set in m variables: the union of six boxes with random corners."""
+    corners = rng.integers(0, side, size=(6, m))
+    grid = np.indices((side,) * m).reshape(m, -1).T
+    return grid[np.any(np.all(grid[:, None, :] <= corners[None, :, :], axis=2), axis=1)]
+
+
+@pytest.mark.parametrize("ba", bases)
+def test_sci_against_dense(ba: str):
+    vander = {"newton": "newton2lagrange", "chebyshev": "chebyshev2lagrange", "legendre": "legendre2lagrange"}
+    cheb2nd = lpfun.basis.nodes.cheb2nd_nodes
+    for m, n, p in [(1, 6, 2.0), (2, 0, 2.0), (2, 1, 1.0), (2, 8, 2.0), (2, 7, 1.0), (3, 5, 2.0), (3, 6, 0.5), (3, 3, np.inf), (4, 4, 2.0)]:
+        for kw in ({}, {"nodes": cheb2nd} if n >= 1 else {}):
+            fun = lpfun.Function(m, n, p, basis=ba, interpolation="sci", **kw, **KW)
+            Vx = getattr(lpfun.basis.vander, vander[ba])(fun.nodes)
+            A = fun.index_set
+            V = np.ones((len(A), len(A)))
+            for d in range(m):
+                V *= Vx[A[:, d][:, None], A[:, d][None, :]]
+            c = np.random.default_rng(m * 10 + n).uniform(-1, 1, len(fun))
+            f = V @ c
+            f_before = f.copy()
+            got = fun.interp(f)
+            np.testing.assert_array_equal(f, f_before)
+            scale = np.abs(V).sum(axis=1).max()
+            np.testing.assert_allclose(V @ got, f, rtol=0, atol=1e-12 * scale)
+            np.testing.assert_allclose(fun.eval(got), f, rtol=0, atol=1e-12 * scale)
+
+
+def test_sci_option():
+    # "sci" changes interp alone, for every basis and with every transform of eval
+    f = np.random.default_rng(0).uniform(-1, 1, len(lpfun.Function(3, 6, **KW)))
+    for ba, tr in product(bases, ("lu", "product_set")):
+        fun = lpfun.Function(3, 6, basis=ba, transform=tr, interpolation="sci", **KW)
+        ref = lpfun.Function(3, 6, basis=ba, transform=tr, **KW)
+        assert (fun.interpolation, fun.transform) == ("sci", tr)
+        c = ref.interp(f)
+        np.testing.assert_allclose(fun.interp(f), c, rtol=0, atol=1e-12 * np.abs(c).max())
+        np.testing.assert_array_equal(fun.eval(c), ref.eval(c))
+    with pytest.raises(ValueError):
+        lpfun.Function(3, 6, interpolation="slice", **KW)
+
+
+def test_sci_rows_in_any_order():
+    # the plan sorts the indices itself
+    from lpfun.core.sci import sci_plan, sci_interp
+
+    fun = lpfun.Function(3, 6, 1.0, basis="chebyshev", transform="lu", **KW)
+    A = fun.index_set
+    f = np.random.default_rng(0).uniform(-1, 1, len(A))
+    ref = sci_interp(f, **sci_plan(A, fun._Vx))
+    perm = np.random.default_rng(1).permutation(len(A))
+    got = sci_interp(f[perm], **sci_plan(A[perm], fun._Vx))
+    np.testing.assert_allclose(got, ref[perm], rtol=0, atol=1e-12 * np.abs(ref).max())
+
+
+def test_sci_against_reference():
+    # the recursion on the tree of the index set against the algorithm as written, and the
+    # tree holds few numbers
+    from lpfun.core.sci import sci_plan, sci_interp
+
+    rng = np.random.default_rng(3)
+    for m, n, p in [(2, 8, 1.0), (3, 6, 2.0), (3, 4, np.inf), (4, 4, 1.0), (5, 3, 2.0)]:
+        fun = lpfun.Function(m, n, p, basis="legendre", **KW)
+        A, V = fun._A, fun._Vx
+        f = rng.uniform(-1, 1, len(A))
+        ref = _sci_reference(A, f, V)
+        perm = rng.permutation(len(A))
+        plan = sci_plan(A[perm], V)
+        assert len(plan["tree"][0]) < len(A)
+        got = sci_interp(f[perm], **plan)
+        np.testing.assert_allclose(got, ref[perm], rtol=0, atol=1e-12 * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("ba", bases)
+def test_sci_factors(monkeypatch, ba: str):
+    # the long lengths solved with the factors of V instead of the inverses; in three and
+    # more variables only thin sets have inverses of more than one number per index
+    from lpfun.core import sci
+
+    monkeypatch.setattr(sci, "SOLVE_MIN", 6)
+    monkeypatch.setattr(sci, "SOLVE_MIN_MD", 5)
+    rng = np.random.default_rng(4)
+    for m, n, p in [(1, 20, 2.0), (2, 30, 2.0), (2, 25, 1.0), (2, 12, np.inf), (3, 14, 0.5), (4, 9, 0.5)]:
+        fun = lpfun.Function(m, n, p, basis=ba, transform="lu", **KW)
+        A, V = fun._A, fun._Vx
+        f = rng.uniform(-1, 1, len(A))
+        ref = _sci_reference(A, f, V)
+        plan = sci.sci_plan(A, V)
+        # the short lengths are inverted, the longer ones while the inverses fit in one
+        # number per index (all of them for p = inf in two variables)
+        lengths = sci._line_lengths(A)
+        assert all(plan["W_off"][L] >= 0 for L in lengths if L < 6)
+        assert len(plan["W_flat"]) <= sum(L * L for L in lengths if L < 6) + len(A)
+        if p != np.inf:
+            assert any(plan["W_off"][L] < 0 for L in lengths)
+            assert plan["F"].shape[0] == max(lengths)
+        got = sci.sci_interp(f, **plan)
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12 * np.abs(ref).max())
+
+
+def test_sci_small_sets():
+    # single indices, one variable, directions with one node, fibres of length 1, lines
+    # along the first or the last axis, against the dense solve; only the lengths of the
+    # lines are inverted
+    from lpfun.core.sci import sci_plan, sci_interp
+
+    V = lpfun.basis.vander.chebyshev2lagrange(lpfun.basis.nodes.cheb2nd_nodes(7))
+    sets = [np.zeros((1, m), dtype=np.int64) for m in (1, 2, 3)]
+    sets.append(np.arange(6)[:, None])
+    for m in (2, 3):
+        for axis in (0, m - 1):
+            line = np.zeros((5, m), dtype=np.int64)
+            line[:, axis] = np.arange(5)
+            sets.append(line)
+    # a box with one node in the first or the last direction
+    sets.append(np.array(list(product(range(1), range(3), range(4)))))
+    sets.append(np.array(list(product(range(3), range(4), range(1)))))
+    # all fibres of length 1 (two variables and three)
+    sets.append(np.array(list(product(range(5), range(1)))))
+    sets.append(np.array(list(product(range(3), range(2), range(1)))))
+    # an L shape in three variables: lines of different lengths in every direction
+    sets.append(np.array([[0, 0, 0], [0, 0, 1], [0, 0, 2], [0, 1, 0], [1, 0, 0], [2, 0, 0]]))
+    rng = np.random.default_rng(5)
+    for A in sets:
+        dense = np.ones((len(A), len(A)))
+        for d in range(A.shape[1]):
+            dense *= V[A[:, d][:, None], A[:, d][None, :]]
+        c = rng.uniform(-1, 1, len(A))
+        plan = sci_plan(A, V)
+        np.testing.assert_allclose(sci_interp(dense @ c, **plan), c, rtol=0, atol=1e-12 * len(A))
+        lines = set()
+        for d in range(A.shape[1]):
+            others = [tuple(np.delete(a, d)) for a in A]
+            lines.update(others.count(o) for o in set(others))
+        assert {L for L in range(len(plan["W_off"])) if plan["W_off"][L] >= 0} == lines
+
+
+@pytest.mark.parametrize("ba", bases)
+def test_sci_irregular_sets(ba: str):
+    # unions of boxes (the fibres terminate at irregular slices) and a set with many long
+    # fibres (the terminating fibres are solved with BLAS); the values given stay as they
+    # are; a lower triangular V (the Newton basis) is no special case of the kernels
+    from lpfun.core.sci import sci_plan, sci_interp
+
+    rng = np.random.default_rng(4)
+    V = lpfun.Function(1, 30, basis=ba, **KW)._Vx
+    sets = [lpfun.Function(3, 30, 2.0, **KW)._A]
+    sets += [_union_of_boxes(rng, m, 9) for m in (2, 3, 4, 5)]
+    for A in sets:
+        f = rng.uniform(-1, 1, len(A))
+        given = f.copy()
+        ref = _sci_reference(A, f, V)
+        got = sci_interp(f, **sci_plan(A, V))
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12 * np.abs(ref).max())
+        assert np.array_equal(f, given)
+
+
+def test_sci_thin_sets():
+    # thin sets, the box of a slice many times larger than the slice: the corrections
+    # sweep on the tails of the fibres instead (by products with BLAS and one by one)
+    from lpfun.core import sci
+
+    rng = np.random.default_rng(6)
+    for m, n, p in [(3, 30, 0.5), (4, 16, 1.0), (5, 10, 1.0), (5, 24, 0.5)]:
+        fun = lpfun.Function(m, n, p, basis="chebyshev", **KW)
+        A, V = fun._A, fun._Vx
+        # the fibres that stay at slice 1, the first with a correction
+        fibres, length = np.unique(A[:, :-1], axis=0, return_counts=True)
+        stay = fibres[length > 1]
+        assert np.prod(stay.max(axis=0) + 1) > sci.TAILS * len(stay)
+        f = rng.uniform(-1, 1, len(A))
+        ref = _sci_reference(A, f, V)
+        got = sci.sci_interp(f, **sci.sci_plan(A, V))
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12 * np.abs(ref).max())
+
+
+def test_sci_windows(monkeypatch):
+    # the completed fibres evaluated for a window of slices at once: windows of one slice,
+    # of a few (fibres terminate inside a window and at its ends), and of all slices; and
+    # the window set by the share of the memory
+    from lpfun.core import sci
+
+    rng = np.random.default_rng(5)
+    V = lpfun.Function(1, 30, basis="chebyshev", **KW)._Vx
+    sets = [lpfun.Function(3, 30, 2.0, basis="chebyshev", **KW)._A]
+    sets.append(lpfun.Function(4, 8, 1.0, basis="chebyshev", **KW)._A)
+    sets += [_union_of_boxes(rng, m, 11) for m in (3, 4)]
+    for A in sets:
+        f = rng.uniform(-1, 1, len(A))
+        ref = _sci_reference(A, f, V)
+        plan = sci.sci_plan(A, V)
+        for window, share in ((1, 1e9), (2, 1e9), (3, 1e9), (8, 1e9), (1000, 1e9), (16, 0.25), (16, 0.01)):
+            monkeypatch.setattr(sci, "WINDOW", window)
+            monkeypatch.setattr(sci, "WINDOW_SHARE", share)
+            got = sci.sci_interp(f, **plan)
+            np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12 * np.abs(ref).max())
+
+
+def test_sci_inverses():
+    # the residual of the Newton-Schulz step without rounding error, against exact rational
+    # arithmetic
+    from fractions import Fraction
+    from lpfun.core.sci import _split_residual
+
+    V = lpfun.Function(1, 40, basis="chebyshev", **KW)._Vx
+    for L in (1, 7, 16):
+        VL = V[:L, :L]
+        X = np.linalg.inv(VL)
+        exact = np.empty((L, L))
+        for a in range(L):
+            for b in range(L):
+                s = Fraction(int(a == b))
+                for t in range(L):
+                    s -= Fraction(VL[a, t]) * Fraction(X[t, b])
+                exact[a, b] = float(s)
+        got = _split_residual(VL, X)
+        np.testing.assert_allclose(got, exact, rtol=0, atol=1e-6 * np.abs(exact).max() + 1e-30)
+
+
+@pytest.mark.parametrize("ba", ["chebyshev", "legendre"])
+def test_sci_two_variables_blas(ba: str):
+    # two variables with BLAS_MIN active fibres and more, and fibres as long: the products
+    # with the inverses go to BLAS (no other test has 48 fibres in a section)
+    from lpfun.core import sci
+
+    rng = np.random.default_rng(7)
+    fun = lpfun.Function(2, 60, 1.0, basis=ba, **KW)
+    V = fun._Vx
+    box = np.array(list(product(range(52), range(50))))
+    for A in (fun._A, box):
+        length = np.bincount(A[:, 0])
+        assert len(length) >= sci.BLAS_MIN and length.max() >= sci.BLAS_MIN
+        f = rng.uniform(-1, 1, len(A))
+        ref = _sci_reference(A, f, V)
+        got = sci.sci_interp(f, **sci.sci_plan(A, V))
+        np.testing.assert_allclose(got, ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+
+
+def test_sci_blocks(monkeypatch):
+    # more than CHUNK values in the fibres of one length: they are solved and evaluated in
+    # several blocks. Fibres of length 1, 2, 3 over three nested squares; the values come
+    # from known coefficients (the dense reference would need 200 MB here)
+    from lpfun.core import sci
+
+    V = lpfun.Function(1, 99, basis="chebyshev", **KW)._Vx
+    length = np.zeros((100, 100), dtype=np.int64)
+    length[:, :], length[:70, :70], length[:4, :4] = 1, 2, 3
+    assert (length == 1).sum() > sci.CHUNK // 2 and 2 * (length == 2).sum() > sci.CHUNK
+    grid = np.indices((100, 100, 3)).reshape(3, -1).T
+    A = grid[grid[:, 2] < length[grid[:, 0], grid[:, 1]]]
+    at = (A[:, 0], A[:, 1], A[:, 2])
+    c = np.random.default_rng(8).uniform(-1, 1, len(A))
+    C = np.zeros((100, 100, 3))
+    C[at] = c
+    f = np.einsum("ia,jb,kc,abc->ijk", V, V, V[:3, :3], C, optimize=True)[at]
+    plan = sci.sci_plan(A, V)
+    # windows of one slice (the fibres completed before, at the start of a window) and of
+    # all three (the fibres that terminate inside a window)
+    for share in (sci.WINDOW_SHARE, 1e9):
+        monkeypatch.setattr(sci, "WINDOW_SHARE", share)
+        got = sci.sci_interp(f, **plan)
+        np.testing.assert_allclose(got, c, rtol=0, atol=1e-12)
+
+
+def test_sci_inverses_accuracy():
+    # the stored inverses are improved by the Newton-Schulz step: their residual, without
+    # rounding error, is several times smaller than that of the computed inverse
+    from lpfun.core import sci
+
+    for ba in ("chebyshev", "legendre"):
+        V = lpfun.Function(1, 47, basis=ba, **KW)._Vx
+        plan = sci.sci_plan(np.arange(48)[:, None], V)
+        W = plan["W_flat"][plan["W_off"][48] :].reshape(48, 48)
+        stored = np.abs(sci._split_residual(V, W)).max()
+        computed = np.abs(sci._split_residual(V, np.linalg.inv(V))).max()
+        assert stored < 0.3 * computed
+
+
+def test_sci_prefix_solve_accuracy():
+    # the refinement step of the solves with the factors: against the solution in exact
+    # rational arithmetic, the error is several times smaller than that of the
+    # substitutions alone (8 right-hand sides, one elimination)
+    from fractions import Fraction
+    from lpfun.core import sci
+
+    L, R = 40, 8
+    V = lpfun.Function(1, L - 1, basis="chebyshev", **KW)._Vx
+    B = np.random.default_rng(9).uniform(-1, 1, (L, R))
+    M = [[Fraction(v) for v in row] for row in np.hstack([V, B])]
+    for k in range(L):
+        for r in range(k + 1, L):
+            factor = M[r][k] / M[k][k]
+            M[r] = [x - factor * y for x, y in zip(M[r], M[k])]
+    exact = np.empty((L, R))
+    for k in range(L - 1, -1, -1):
+        for t in range(R):
+            s = M[k][L + t] - sum(M[k][j] * M[j][L + t] for j in range(k + 1, L))
+            M[k][L + t] = s / M[k][k]
+            exact[k, t] = float(M[k][L + t])
+    F = sci._factors(V)
+    plain, refined = B.copy(), B.copy()
+    for t in range(R):
+        x = plain[:, t].copy()
+        sci._substitute(F, x)
+        plain[:, t] = x
+        x = refined[:, t].copy()
+        sci._prefix_solve(F, V, x, np.empty(L))
+        refined[:, t] = x
+    assert np.linalg.norm(refined - exact) < 0.5 * np.linalg.norm(plain - exact)
+    assert np.linalg.norm(refined - exact) < 4e-16 * np.linalg.norm(exact)
+
+
+def test_sci_factors_thresholds(monkeypatch):
+    # SOLVE_MIN holds in one and two variables, SOLVE_MIN_MD in three and more
+    from lpfun.core import sci
+
+    monkeypatch.setattr(sci, "SOLVE_MIN", 6)
+    monkeypatch.setattr(sci, "SOLVE_MIN_MD", 12)
+    for m, n, p, solve_min in [(2, 25, 1.0, 6), (3, 14, 0.5, 12), (3, 20, 0.5, 12)]:
+        fun = lpfun.Function(m, n, p, basis="chebyshev", **KW)
+        plan = sci.sci_plan(fun._A, fun._Vx)
+        lengths = sci._line_lengths(fun._A)
+        assert all(plan["W_off"][L] >= 0 for L in lengths if L < solve_min)
+        # the inverses of the lengths below 12 do not all fit in one number per index
+        assert sum(L * L for L in lengths if L < 12) > len(fun._A)
+        assert any(plan["W_off"][L] < 0 for L in lengths if L < 12) == (m == 2)
+
+
+def test_sci_window_choice(monkeypatch):
+    # the window: WINDOW_SHARE numbers per index, at most WINDOW slices, at least one
+    from lpfun.core import sci
+
+    seen = []
+    work = sci._work
+
+    def spy(off, n, window):
+        seen.append(window)
+        return work(off, n, window)
+
+    monkeypatch.setattr(sci, "_work", spy)
+    V = lpfun.Function(1, 79, basis="chebyshev", **KW)._Vx
+    for last, window in [(80, 16), (24, 6), (5, 1), (1, 1)]:
+        A = np.array(list(product(range(2), range(2), range(last))))
+        sci.sci_interp(np.ones(len(A)), **sci.sci_plan(A, V))
+        assert seen[-1] == window
+
+
+@pytest.fixture
+def sci_python(monkeypatch):
+    # the kernels of lpfun.core.sci as plain Python: the compiled ones have frozen the
+    # constants of the module (BLAS_MIN, BLAS_BLOCK, CHUNK, TAILS), these read them per call
+    from lpfun.core import sci
+
+    for name in dir(sci):
+        kernel = getattr(sci, name)
+        if hasattr(kernel, "py_func"):
+            monkeypatch.setattr(sci, name, kernel.py_func)
+    return sci
+
+
+@pytest.mark.parametrize("ba", ["chebyshev", "legendre"])
+def test_sci_regimes(sci_python, monkeypatch, ba: str):
+    # every regime of the kernels on small sets: loops and BLAS, blocks of a few fibres,
+    # corrections on boxes and on tails
+    sci = sci_python
+    rng = np.random.default_rng(10)
+    V = lpfun.Function(1, 8, basis=ba, **KW)._Vx
+    sets = [_union_of_boxes(rng, m, 9) for m in (2, 3, 3, 4, 5)]
+    sets += [lpfun.Function(m, 8, p, **KW)._A for m, p in [(3, 0.5), (4, 1.0), (4, 2.0)]]
+    cases = [(A, rng.uniform(-1, 1, len(A))) for A in sets]
+    cases = [(A, f, _sci_reference(A, f, V), sci.sci_plan(A, V)) for A, f in cases]
+    tails = []
+    correct_tails = sci._correct_tails
+
+    def spy(*args):
+        tails.append(1)
+        return correct_tails(*args)
+
+    monkeypatch.setattr(sci, "_correct_tails", spy)
+    regimes = [
+        dict(),
+        dict(BLAS_MIN=2, BLAS_BLOCK=1),
+        dict(BLAS_MIN=10**9, BLAS_BLOCK=10**9),
+        dict(BLAS_BLOCK=1, CHUNK=1, WINDOW_SHARE=1e9),
+        dict(BLAS_BLOCK=1, CHUNK=1, WINDOW=1),
+        dict(TAILS=0.0, BLAS_BLOCK=1),
+        dict(TAILS=0.0, BLAS_BLOCK=10**9),
+        dict(TAILS=1e9),
+    ]
+    for regime in regimes:
+        del tails[:]
+        with monkeypatch.context() as patch:
+            for name, value in regime.items():
+                patch.setattr(sci, name, value)
+            for A, f, ref, plan in cases:
+                got = sci.sci_interp(f, **plan)
+                np.testing.assert_allclose(got, ref, rtol=0, atol=1e-13 * np.abs(ref).max())
+        if "TAILS" in regime:
+            assert (len(tails) > 0) == (regime["TAILS"] == 0.0)
+
+
+@pytest.mark.parametrize("ba", bases)
+@pytest.mark.parametrize("pr", precomputation)
+def test_sci_function(ba: str, pr: bool):
+    # interpolation="sci" through lpfun.Function: every basis (also the Newton basis, with
+    # V lower triangular), with and without precomputed inverses of the factors, which it
+    # does not use, against the dense solve
+    cheb2nd = lpfun.basis.nodes.cheb2nd_nodes
+    cases = [(1, 9, 2.0, {}), (2, 9, 1.0, {}), (3, 6, 2.0, {"nodes": cheb2nd}), (4, 4, np.inf, {})]
+    for m, n, p, kw in cases:
+        kw = dict(basis=ba, transform="lu", interpolation="sci", precomputation=pr, **kw, **KW)
+        fun = lpfun.Function(m, n, p, **kw)
+        # no layout of an evaluation on product sets is built for it
+        assert fun._sci_plan is not None and fun._product_set_plan is None
+        A, Vx = fun.index_set, fun._Vx
+        V = np.ones((len(A), len(A)))
+        for d in range(m):
+            V *= Vx[A[:, d][:, None], A[:, d][None, :]]
+        f = np.random.default_rng(11).uniform(-1, 1, len(fun))
+        c = np.linalg.solve(V, f)
+        got = fun.interp(f)
+        np.testing.assert_allclose(got, c, rtol=0, atol=1e-12 * np.abs(c).max())
+        np.testing.assert_allclose(fun.eval(got), f, rtol=0, atol=1e-12)

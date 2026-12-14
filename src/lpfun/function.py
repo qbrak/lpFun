@@ -37,6 +37,7 @@ from lpfun.core.product_set import (
     product_set_plan,
     product_set_eval,
 )
+from lpfun.core.sci import sci_plan, sci_interp
 
 # basis
 from lpfun.basis.diff import (
@@ -162,7 +163,7 @@ class Function(AbstractFunction):
         report: bool = True,
         backend: Literal["auto", "tube", "blas"] = "auto",
         transform: Literal["auto", "lu", "product_set"] = "auto",
-        interpolation: Literal["lu", "lu_refine"] = "lu",
+        interpolation: Literal["lu", "lu_refine", "sci"] = "lu",
     ):
         """
         Initialize the `Function` object for multivariate polynomial interpolation on quasi-tensorial grids.
@@ -247,6 +248,12 @@ class Function(AbstractFunction):
             evaluation, with the buffers and the restriction of "product_set"; the buffers
             grow with m for thin index sets, and the memory limit of `transform="auto"`
             does not apply to them.
+            "sci" is slice-correction interpolation (`lpfun.core.sci`), which uses the 1D
+            Vandermonde matrix alone. It needs several times less memory than "lu_refine"
+            (mostly less than "lu") and is about as accurate as "lu_refine", but it is
+            slower: 2 to 30 times slower than "lu" at a million coefficients. For the
+            Newton basis it gains nothing over "lu". It does not use `backend` or
+            `precomputation`.
             The default is "lu".
 
         Raises
@@ -298,7 +305,7 @@ class Function(AbstractFunction):
         if not transform in ["auto", "lu", "product_set"]:
             self._stop_spinner() if report else None
             raise ValueError("Invalid choice for transform.")
-        if not interpolation in ["lu", "lu_refine"]:
+        if not interpolation in ["lu", "lu_refine", "sci"]:
             self._stop_spinner() if report else None
             raise ValueError("Invalid choice for interpolation.")
         self._interpolation = str(interpolation)
@@ -434,15 +441,18 @@ class Function(AbstractFunction):
         self._spinner_label = "Constructing transform plan..."
         plan_start = time.time()
         self._plan = transform_plan(self._T, self._cs_T, self._pi, self._m, self._backend)
-        # layout of the evaluation on product sets, for `eval` or for the residual of the
-        # refined `interp`
+        # layouts of the evaluation on product sets, for `eval` or for the residual of the
+        # refined `interp`, and of the slice-correction interpolation
         self._product_set_plan = None
-        if self._transform == "product_set" or self._interpolation == "lu_refine":
-            try:
+        self._sci_plan = None
+        try:
+            if self._transform == "product_set" or self._interpolation == "lu_refine":
                 self._product_set_plan = self._get_product_set_plan()
-            except Exception:
-                self._stop_spinner() if report else None
-                raise
+            if self._interpolation == "sci":
+                self._sci_plan = sci_plan(self._A, self._Vx)
+        except Exception:
+            self._stop_spinner() if report else None
+            raise
         if auto_transform and self._transform == "product_set":
             # "auto" does not pay for the speed with buffers much larger than |A|
             limit = max(product_set.MEMORY * len(self), product_set.SMALL)
@@ -534,7 +544,7 @@ class Function(AbstractFunction):
 
     @property
     def interpolation(self) -> str:
-        """The algorithm behind `interp`, "lu" or "lu_refine"."""
+        """The algorithm behind `interp`, "lu", "lu_refine" or "sci"."""
         return self._interpolation
 
     def _get_product_set_plan(self) -> dict:
@@ -574,6 +584,8 @@ class Function(AbstractFunction):
         sampled on the interpolation grid and returns the corresponding coefficients
         in the chosen polynomial basis.
         With `interpolation="lu_refine"` one step of iterative refinement follows.
+        With `interpolation="sci"` the coefficients are found by slice-correction
+        interpolation instead.
 
         Parameters
         ----------
@@ -605,7 +617,10 @@ class Function(AbstractFunction):
         return coefficients
 
     def _interp(self, function_values: np.ndarray) -> np.ndarray:
-        """Coefficients of the interpolant by the transform with the triangular factors."""
+        """Coefficients of the interpolant by the transform with the triangular factors, or
+        by slice-correction interpolation with interpolation="sci"."""
+        if self._interpolation == "sci":
+            return sci_interp(function_values, **self._sci_plan)
         if self._interp_solve:
             return itransform(
                 self._interp_factors, self._interp_lower, function_values, **self._plan

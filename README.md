@@ -228,9 +228,11 @@ The option `interpolation` chooses the algorithm behind `interp`.
 | ---------------- | -------------------------------------------------------------------------------------------- |
 | `"lu"` (default) | Applies the inverses of the triangular factors, as `backend` says.                           |
 | `"lu_refine"`    | `"lu"` and one step of iterative refinement, the residual evaluated as `"product_set"` does. |
+| `"sci"`          | Slice-correction interpolation, with the 1D Vandermonde matrix alone; no `backend`.          |
 
 `"lu_refine"` removes most of the rounding error of the triangular factors, at the cost of
-a second interpolation and one evaluation.
+a second interpolation and one evaluation. `"sci"` is about as accurate with a fraction of
+the memory, and is slower than `"lu"`.
 
 ### Main methods
 
@@ -257,7 +259,7 @@ a second interpolation and one evaluation.
 | `fun.leja_order`        | `numpy.ndarray` | Leja ordering used to order the interpolation nodes.               |
 | `fun.backend`           | `str`           | Backend in use, `"tube"` or `"blas"`.                              |
 | `fun.transform`         | `str`           | Algorithm behind `eval`, `"lu"` or `"product_set"`.                |
-| `fun.interpolation`     | `str`           | Algorithm behind `interp`, `"lu"` or `"lu_refine"`.                |
+| `fun.interpolation`     | `str`           | Algorithm behind `interp`, `"lu"`, `"lu_refine"` or `"sci"`.       |
 
 ### Special methods
 
