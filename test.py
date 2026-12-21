@@ -275,7 +275,7 @@ def test_leja_order_large_degree_interp():
     assert np.abs(fun.interp(V @ c) - c).max() <= 5e-12
 
 
-# BLAS backend of the LU transforms
+# BLAS backend of the univariate DDS transforms
 
 BLAS_NS = [1, 4, 7]
 

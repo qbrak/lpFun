@@ -1,5 +1,5 @@
 """
-The LU transforms behind `interp`, `eval`, `diff` and `diffT`.
+The univariate DDS transforms behind `interp`, `eval`, `diff` and `diffT`.
 
 A transform applies a triangular (n+1) x (n+1) matrix M, a factor of the 1D Vandermonde
 matrix, of its inverse or of a differentiation matrix, to every tube of the index set: a
